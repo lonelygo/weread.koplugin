@@ -1039,24 +1039,33 @@ function Content.extract_reader_state(html, json_decode)
     return ReaderState.extract(html, json_decode)
 end
 
+local function catalog_error(node)
+    local kind = WeRead.classify_response_error(node)
+    if kind == "authentication" then return "authentication_required" end
+    if kind then return "catalog_rejected" end
+end
+
 function Content.normalize_chapters(payload, book_id)
-    local records = payload
-    if type(payload) == "table" and payload.data then
-        records = payload.data
-    end
-    if type(records) ~= "table" then
-        return {}
+    local reason = catalog_error(payload)
+    local records = type(payload) == "table" and (payload.data or payload)
+    if records ~= payload then reason = reason or catalog_error(records) end
+    if reason or type(records) ~= "table" then
+        return {}, nil, reason or "catalog_unavailable"
     end
     if records.bookId or records.updated then
         records = { records }
     end
-    for record_index, record in ipairs(records) do
-        if tostring(record.bookId or "") == tostring(book_id) then
-            return record.updated or record.chapterInfos or record.chapters or {},
-                tonumber(record.bookVersion or record.version)
+    for _i, record in ipairs(records) do
+        if type(record) == "table" and tostring(record.bookId or "") == tostring(book_id) then
+            reason = catalog_error(record)
+            local chapters = record.updated or record.chapterInfos or record.chapters
+            if reason or type(chapters) ~= "table" then
+                return {}, nil, reason or "catalog_unavailable"
+            end
+            return chapters, tonumber(record.bookVersion or record.version)
         end
     end
-    return {}
+    return {}, nil, "catalog_unavailable"
 end
 
 function Content.first_readable_chapter(chapters)
@@ -2198,7 +2207,8 @@ function Content.fetch_catalog(client, book)
     local catalog = client:post_json("https://weread.qq.com/web/book/chapterInfos", {
         bookIds = { tostring(book_id) },
     }, { referer = reader_url })
-    local records, version = Content.normalize_chapters(catalog, book_id)
+    local records, version, reason = Content.normalize_chapters(catalog, book_id)
+    if reason then error("chapter catalog unavailable: " .. reason, 0) end
     local chapters = Content.readable_chapters(records)
     book.book_version = version or book.book_version
     book.chapters = chapters

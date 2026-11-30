@@ -12,7 +12,7 @@ end
 
 local LibraryDB = {}
 LibraryDB.__index = LibraryDB
-local SCHEMA_VERSION = 3
+local SCHEMA_VERSION = 4
 -- Shared by every LibraryDB object in this KOReader process. Rows carrying a
 -- different token came from a crashed/restarted process and can be recovered
 -- immediately without waiting for the same book to be reopened.
@@ -42,6 +42,20 @@ local function decode(value)
         return json.decode and json.decode(value) or json:decode(value)
     end)
     return ok and type(result) == "table" and result or nil
+end
+
+local function local_page_bookmark(item)
+    if type(item) ~= "table" then return false end
+    local page = item.page
+    local pageno = item.pageno
+    local has_page = (type(page) == "string" or type(page) == "number")
+        and tostring(page) ~= ""
+    local has_pageno = (type(pageno) == "string" or type(pageno) == "number")
+        and tostring(pageno) ~= ""
+    local no_drawer = item.drawer == nil or item.drawer == false
+    local no_start = item.pos0 == nil or tostring(item.pos0) == ""
+    local no_end = item.pos1 == nil or tostring(item.pos1) == ""
+    return (has_page or has_pageno) and no_drawer and no_start and no_end
 end
 
 local function close_statement(stmt)
@@ -250,6 +264,47 @@ function LibraryDB:open()
             claim_token = "TEXT NOT NULL DEFAULT ''", claimed_at = "INTEGER NOT NULL DEFAULT 0",
             replacement_id = "TEXT NOT NULL DEFAULT ''",
         })
+        -- KOReader page bookmarks are local navigation markers. Older builds
+        -- classified them as uploadable annotations even though they have no
+        -- selected range and can never satisfy WeRead's highlight contract.
+        -- Reclassify only rows that provably never reached a write attempt.
+        -- Remote identities, tombstones and ambiguous writes keep their exact
+        -- state so the migration cannot hide or replay uncertain mutations.
+        db:exec([[
+            CREATE TEMP TABLE weread_local_bookmark_migration (
+                local_id TEXT PRIMARY KEY
+            ) WITHOUT ROWID
+        ]])
+        local legacy_pages = db:prepare([[
+            SELECT local_id, payload FROM local_annotation_outbox
+             WHERE kind='bookmark'
+               AND sync_state IN ('local_only','local_existing')
+               AND remote_id='' AND remote_kind='' AND replacement_id=''
+               AND (upload_payload IS NULL OR upload_payload='')
+               AND last_attempt_at=0
+        ]])
+        local remember_page = db:prepare([[
+            INSERT OR IGNORE INTO weread_local_bookmark_migration (local_id)
+            VALUES (?)
+        ]])
+        local legacy_page = legacy_pages:reset():step()
+        while legacy_page do
+            if local_page_bookmark(decode(legacy_page[2])) then
+                remember_page:reset():bind(tostring(legacy_page[1])):step()
+            end
+            legacy_page = legacy_pages:step()
+        end
+        close_statement(legacy_pages)
+        close_statement(remember_page)
+        db:exec([[
+            UPDATE local_annotation_outbox
+               SET sync_state='local_bookmark', last_error='',
+                   claim_token='', claimed_at=0
+             WHERE local_id IN (
+                SELECT local_id FROM weread_local_bookmark_migration
+             )
+        ]])
+        db:exec("DROP TABLE weread_local_bookmark_migration")
         db:exec("CREATE INDEX IF NOT EXISTS chapters_position ON chapters(book_id, position)")
         db:exec("CREATE INDEX IF NOT EXISTS read_time_pending ON read_time_outbox(state, id)")
         db:exec([[
@@ -1306,6 +1361,7 @@ end
 
 LibraryDB.annotationLocalId = annotation_local_id
 LibraryDB.compactLocalAnnotations = compact_annotations
+LibraryDB.isLocalPageBookmark = local_page_bookmark
 
 -- Save the complete native KOReader annotation snapshot. An empty snapshot is
 -- meaningful because it records deletion of the last local mark. Upload stays
@@ -1344,7 +1400,8 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
         local existing = {}
         stmt = db:prepare([[
             SELECT local_id, kind, payload, upload_payload, present,
-                   sync_state, remote_id, remote_kind, created_at
+                   sync_state, remote_id, remote_kind, created_at,
+                   replacement_id, last_attempt_at, last_error
               FROM local_annotation_outbox
              WHERE book_id=? AND document_path=?
         ]])
@@ -1359,6 +1416,9 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 remote_id = tostring(row[7] or ""),
                 remote_kind = tostring(row[8] or ""),
                 created_at = tonumber(row[9]) or os.time(),
+                replacement_id = tostring(row[10] or ""),
+                last_attempt_at = tonumber(row[11]) or 0,
+                last_error = tostring(row[12] or ""),
             }
             row = stmt:step()
         end
@@ -1407,7 +1467,30 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
             local remote_kind = previous and previous.remote_kind or ""
             local last_error = annotation.upload_error
 
-            if previous then
+            local page_bookmark = local_page_bookmark(annotation)
+            local previous_upload = previous and previous.upload_payload or ""
+            local previous_annotation = previous and decode(previous.payload)
+            local can_stay_local = not previous
+                or (local_page_bookmark(previous_annotation)
+                    and remote_id == "" and previous_upload == ""
+                    and previous.remote_kind == ""
+                    and previous.replacement_id == ""
+                    and previous.last_attempt_at == 0
+                    and previous.last_error ~= "invalid_local_payload"
+                    and (state == "local_only" or state == "local_existing"
+                        or state == "local_bookmark"))
+            if page_bookmark and can_stay_local then
+                state = "local_bookmark"
+                last_error = nil
+            elseif page_bookmark and previous
+                and (not previous_annotation
+                    or previous.last_error == "invalid_local_payload") then
+                last_error = "invalid_local_payload"
+            elseif previous and state == "local_bookmark" then
+                state = changed and "local_only" or "local_existing"
+            end
+
+            if previous and state ~= "local_bookmark" then
                 if remote_id ~= "" and remote_kind ~= ""
                     and remote_kind ~= annotation.kind then
                     state = "delete_pending"

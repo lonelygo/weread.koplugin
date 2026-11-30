@@ -1779,6 +1779,21 @@ function ProgressSync:sync_now()
     })
 end
 
+-- Capture provenance for durable time rows without opening the online report
+-- gate. The document identity must still match the requested WeRead book.
+function ProgressSync:position_for_capture(book_id)
+    local current = self.detect_book()
+    if not current or tostring(current) ~= tostring(book_id)
+        or is_mp_book(book_id) then
+        return nil, nil, false
+    end
+    local position, reason = self:capture_local()
+    if not position then
+        return nil, reason or "position_unavailable", true
+    end
+    return position, nil, true
+end
+
 function ProgressSync:position_for_report(book_id)
     local current = self.detect_book()
     if not current or tostring(current) ~= tostring(book_id)

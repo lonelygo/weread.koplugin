@@ -811,6 +811,32 @@ assert(repair_state.probe_calls == 1 and repair_state.annotations == 1 and repai
     "a reachable service did not wake source repair for the open book")
 repair_sync:deactivate()
 
+-- Manual upload must wait for the open reader's source lookup. Its catalog
+-- can report expired login after a successful service probe.
+do
+    local sync_ui, ui_state, _, ui_step = fixture()
+    ui_state.account = "source-diagnostic"
+    local phase, retried = "running", 0
+    sync_ui.plugin.offline_annotations = {
+        pendingSourceBook = function() end,
+        sourceRepairStatus = function() return phase end,
+        retrySourceNow = function() retried = retried + 1 end,
+    }
+    sync_ui.plugin.library_db.offlineStatus = function()
+        return { available = true, pending_seconds = 0, unlocated_annotations = 1,
+            annotations = { local_only = 1 } }
+    end
+    sync_ui:activate()
+    assert(sync_ui:startManual())
+    ui_step()
+    assert(retried == 1 and table.concat(ui_state.notices, ",") == "started")
+    phase = "annotation_catalog_login"
+    sync_ui:request("annotation_source_finished")
+    ui_step()
+    assert(table.concat(ui_state.notices, ",") == "started,annotation_catalog_login")
+    sync_ui:deactivate()
+end
+
 -- A newer eligible connectivity signal is not lost behind an in-flight
 -- failed probe. It permits one fresh read-only check; later queue captures do
 -- not keep retrying that failure.

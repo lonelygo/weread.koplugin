@@ -191,6 +191,9 @@ function Sync:_finishManual(reason)
     if not attempt or self.paused or read_writer or annotation_writer then return end
     local progress = self.plugin.progress_sync
     if progress.pulling or progress.uploading or progress.reconciling or progress:awaiting_choice() then return end
+    local repairs = self.plugin.offline_annotations
+    local repair_status = repairs and repairs.sourceRepairStatus and repairs:sourceRepairStatus()
+    if repair_status == "running" and not (reason or attempt.failure) then return end
     local snapshot = require("weread.lib.sync_status").get(self.plugin)
     local db = self.plugin.library_db
     if attempt.start_seconds and db.readTimeReceipts then
@@ -206,7 +209,7 @@ function Sync:_finishManual(reason)
         elseif snapshot.state == "pending" and (snapshot.unlocated_annotations or 0) > 0
             and snapshot.pending_annotations == snapshot.unlocated_annotations
             and (snapshot.pending_seconds or 0) == 0 and (snapshot.pending_progress or 0) == 0 then
-            reason = "locate_annotations"
+            reason = repair_status or "locate_annotations"
         elseif snapshot.state == "pending" then reason = attempt.row_reason or (attempt.accepted and "partial" or "pending")
         elseif (snapshot.rejected_seconds or 0) > 0 then reason = "review"
         elseif held then reason = "unknown"
@@ -310,6 +313,10 @@ function Sync:request(reason, context)
     if reason == "login_completed" or reason == "account_cleared" then
         self:_invalidate()
         self.recheck = true
+    end
+    if reason == "manual_sync" or reason == "login_completed" then
+        local repairs = self.plugin.offline_annotations
+        if repairs and repairs.retrySourceNow then repairs:retrySourceNow() end
     end
     if reason == "annotation_captured" and context.live and self:isConnected() then
         -- A newly edited note uses its own endpoint and is independent of

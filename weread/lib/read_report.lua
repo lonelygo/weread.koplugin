@@ -197,6 +197,7 @@ end
 
 local function context_error_kind(message)
     local reason = message:match("remote progress unavailable: ([%w_]+)")
+        or message:match("chapter catalog unavailable: ([%w_]+)")
     if not reason and message:match("HTTP%s+[%w]+") then
         reason = RemoteProgress.request_reason(message)
     end
@@ -265,6 +266,7 @@ function ReadReport:new(options)
         get_document = options.get_document,
         detect_book = options.detect_book,
         position_provider = options.position_provider,
+        capture_position_provider = options.capture_position_provider,
         is_online = options.is_online or function() return true end,
         gate = options.gate,
         request_sync = options.request_sync or function() end,
@@ -721,16 +723,26 @@ function ReadReport:_capture_active_time(position, options)
         and type(self.library_db.stageOnlineReadTime) == "function"
     if elapsed <= 0 and not options.force_offline
         and not can_flush_tail then return 0 end
-    if not position and type(self.position_provider) == "function"
-        and self.current_book_id then
-        position = self.position_provider(self.current_book_id)
+    local positively_online = self.is_online() == true
+    local durable_boundary = options.force_offline == true
+        or options.handoff_due == true
+        or self.network_offline == true
+        or not positively_online
+    if self.current_book_id then
+        if durable_boundary and type(self.capture_position_provider) == "function" then
+            -- A verified report position can intentionally be a held cloud
+            -- anchor inside the current rendered page. Durable provenance is
+            -- the physical local point, so never reuse that online choice.
+            position = self.capture_position_provider(self.current_book_id)
+        elseif not position and type(self.position_provider) == "function" then
+            position = self.position_provider(self.current_book_id)
+        end
     end
     local first_id
     if self.library_db and type(self.library_db.enqueueReadTime) == "function"
         and self.current_book_id then
         local queued
         local modern_offline = false
-        local positively_online = self.is_online() == true
         local missed_restore = not options.force_offline
             and self.network_offline and positively_online
         local connected = not options.force_offline and not self.network_offline

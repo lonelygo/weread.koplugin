@@ -144,13 +144,19 @@ assert(not store:get("900001", "original", "1")
     and not plugin.settings:get("books", {})["900001"].annotation_documents[stable],
     "legacy annotation fixture retained its source metadata")
 connected = false
-annotate("这是第1章的第1段", "在线私密笔记一", "2026-11-25 09:00:01")
-annotate("这是第1章的第2段", "在线私密笔记二", "2026-11-25 09:00:02")
+annotate("这是第1章的第1段", nil, "2026-11-25 09:00:01")
+annotate("这是第1章的第2段", "离线私密笔记二", "2026-11-25 09:00:02")
+local page_bookmark = reader().bookmark:getCurrentPageNumber()
+assert(not reader().bookmark:isPageBookmarked(page_bookmark),
+    "fixture page was already bookmarked")
+reader().bookmark:toggleBookmark()
+assert(reader().bookmark:isPageBookmarked(page_bookmark),
+    "native page bookmark was not stored in the KOReader sidecar")
 local old_issues = plugin.library_db:listUnlocatedAnnotations()
 local unlocated_before_reopen = unlocated_count()
 assert(#api("/__state").annotation_writes == 0
     and #old_issues >= 1 and unlocated_before_reopen == 2,
-    "legacy offline marks were not retained as two unlocated rows")
+    "page bookmark entered the upload queue or legacy marks were not retained")
 reader():onClose()
 FileManager:showFiles(root .. "/books")
 wait_for("file manager before legacy reopen", function()
@@ -163,6 +169,8 @@ wait_for("legacy aggregate reopened", function()
 end)
 plugin = reader().weread
 store = plugin:_annotationStore()
+assert(reader().bookmark:isPageBookmarked(page_bookmark),
+    "native page bookmark did not survive closing and reopening the book")
 wait_for("legacy marks loaded without user editing", function()
     return unlocated_count() == 2
 end)
@@ -178,6 +186,29 @@ wait_for("second live annotation receipt", function()
 end)
 assert(plugin.library_db:localAnnotationStatus().synced == 2,
     "both actionable marks retain receipts")
+local annotation_state = api("/__state")
+local bookmark_write, thought_write
+for _, write in ipairs(annotation_state.annotation_writes) do
+    if write.path == "/web/book/addBookmark" then bookmark_write = write
+    elseif write.path == "/web/review/add" then thought_write = write end
+end
+assert(bookmark_write and thought_write and #annotation_state.annotation_writes == 2,
+    "highlight and private thought did not use their verified endpoints")
+for _, write in ipairs({ bookmark_write, thought_write }) do
+    local payload = write.payload
+    assert(tostring(payload.bookId) == "900001"
+            and tonumber(payload.chapterUid) == 1
+            and tonumber(payload.chapterIdx) == 1
+            and tonumber(payload.bookVersion) == 17
+            and tostring(payload.range):match("^%d+%-%d+$")
+            and payload.decoded_mark_text ~= nil,
+        "annotation upload omitted edition, chapter, range or original text")
+end
+assert(bookmark_write.payload.decoded_mark_text == "这是第1章的第1段"
+        and thought_write.payload.decoded_mark_text == "这是第1章的第2段"
+        and thought_write.payload.content == "离线私密笔记二"
+        and thought_write.payload.isPrivate == 1,
+    "annotation payloads do not preserve the selected original text and private thought")
 assert(store:get("900001", "original", "1")
     and plugin.settings:get("books", {})["900001"].annotation_documents[stable],
     "opening the old incremental book did not restore its source metadata")

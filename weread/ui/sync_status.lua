@@ -75,6 +75,8 @@ local result_messages = {
     pending = "Pending records are saved. Open Review records for details by book.",
     partial = "Part of the upload received success receipts. The remaining records are listed below.",
     locate_annotations = "The remaining annotations need a location. Review records shows the book and reason.",
+    annotation_catalog_login = "WeRead asked for a valid login to load the chapter catalog. Your annotations are saved.",
+    annotation_catalog_unavailable = "WeRead could not provide the chapter catalog. Your annotations are saved for retry.",
     login_renewed = "WeRead renewed the login. Pending records will be tried again.",
     time_position_pending = "Reading time is saved. The book's current cloud position could not be confirmed.",
     uploaded_with_review = "New uploads received success receipts. Some earlier records still need review.",
@@ -109,7 +111,7 @@ function M:showManualSyncResult(reason, status)
             (status.review_time_count or 0) + (status.unknown_annotations or 0))
     end
     if (status.unlocated_annotations or 0) > 0 then
-        message = message .. "\n" .. T(_("%1 annotations need a location. Open the original book to locate them."), status.unlocated_annotations)
+        message = message .. "\n" .. T(_("%1 annotations still need a text location."), status.unlocated_annotations)
     end
     self:showInfo(message)
 end
@@ -137,7 +139,7 @@ local function details(status, db)
     lines[#lines + 1] = T(_("Reading time pending: %1 s"), status.pending_seconds)
     lines[#lines + 1] = T(_("Highlights and notes pending: %1"), status.pending_annotations)
     if (status.unlocated_annotations or 0) > 0 then
-        lines[#lines + 1] = T(_("%1 annotations need a location. Open the original book to locate them."), status.unlocated_annotations)
+        lines[#lines + 1] = T(_("%1 annotations need a text location. See Review records for the reason."), status.unlocated_annotations)
     end
     lines[#lines + 1] = T(_("Books with progress pending: %1"), status.pending_progress)
     for _i, book in ipairs(status.conflicts) do

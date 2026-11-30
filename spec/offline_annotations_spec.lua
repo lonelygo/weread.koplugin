@@ -237,7 +237,18 @@ assert(reconnect_started and active,
         .. tostring(reconnect_started) .. "/" .. tostring(active)
         .. "/request=" .. tostring(coordinator.request)
         .. "/lease=" .. tostring(coordinator.network_lease))
+assert(coordinator:sourceRepairStatus() == "running")
+local denied_repair = active
+active = nil
+denied_repair.on_done({ ok = false, error = "chapter catalog unavailable: authentication_required" })
+assert(coordinator:sourceRepairStatus() == "annotation_catalog_login"
+    and not coordinator:pendingSourceBook() and not db:nextLocalAnnotationWork(),
+    "catalog login failure lost the pending record or advertised a write")
+coordinator:retrySourceNow()
+assert(coordinator:pendingSourceBook() == "book" and coordinator:drain() and active,
+    "a manual retry could not resume source repair after login")
 finish()
+assert(not coordinator:sourceRepairStatus())
 assert(db:nextLocalAnnotationWork(),
     "reconnect source repair did not make the old row uploadable")
 annotations[2] = nil

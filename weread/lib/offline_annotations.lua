@@ -80,6 +80,21 @@ function OfflineAnnotations:pendingSourceBook()
         and self:_source_repair_context(repair) then return repair.book_id end
 end
 
+function OfflineAnnotations:sourceRepairStatus()
+    local request = self.source_repair_request
+    if request and self:_source_repair_context(request.repair) then return "running" end
+    local repair = self.source_repair_pending
+    if repair and self:_source_repair_context(repair) then return repair.catalog_issue end
+end
+
+function OfflineAnnotations:retrySourceNow()
+    local repair = self.source_repair_pending
+    if repair and repair.catalog_issue and self:_source_repair_context(repair) then
+        repair.next_attempt_at = 0
+        self:_cancel_source_retry()
+    end
+end
+
 local function retry_delay(repair, reason)
     repair.attempts = (tonumber(repair.attempts) or 0) + 1
     local base = tostring(reason or ""):find("low_memory", 1, true) and 120 or 60
@@ -207,6 +222,9 @@ function OfflineAnnotations:_start_source_repair()
                 self:_start_source_repair()
             elseif valid and not self.source_repair_pending then
                 local reason = result and result.error or "worker_no_result"
+                local catalog_reason = tostring(reason):match("chapter catalog unavailable: ([%w_]+)")
+                repair.catalog_issue = catalog_reason == "authentication_required" and "annotation_catalog_login"
+                    or catalog_reason and "annotation_catalog_unavailable" or nil
                 local delay = retry_delay(repair, reason)
                 repair.next_attempt_at = self.now() + delay
                 self.source_repair_pending = repair
@@ -310,7 +328,10 @@ function OfflineAnnotations:capture(book_id, path, annotations, modified_items)
     for _, annotation in ipairs(annotations) do
         local item = copy(annotation)
         local local_id = LibraryDB.annotationLocalId(book_id, path, annotation)
-        if active_document and book and (resolve_all or modified[local_id]) then
+        local page_bookmark = type(LibraryDB.isLocalPageBookmark) == "function"
+            and LibraryDB.isLocalPageBookmark(annotation)
+        if not page_bookmark and active_document and book
+            and (resolve_all or modified[local_id]) then
             local ok, payload, reason = pcall(
                 self.resolver.resolve,
                 active_document, book, annotation, store)
