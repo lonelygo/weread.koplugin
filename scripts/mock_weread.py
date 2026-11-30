@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import deque
+from datetime import datetime, timezone, timedelta
 import hashlib
 import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -211,6 +212,23 @@ class MockServer(ThreadingHTTPServer):
                 if control["gateway_progress"] is not None:
                     return 200, dict(book=control["gateway_progress"].copy())
                 return 200, self.get_progress(book_id)
+            if api == "/readdata/detail":
+                if data.get("mode", "monthly") != "monthly":
+                    raise ValueError("mock reading statistics support monthly mode only")
+                cst = timezone(timedelta(hours=8))
+                seed = int(data.get("baseTime") or time.time())
+                selected = datetime.fromtimestamp(seed, cst)
+                base_time = int(datetime(
+                    selected.year, selected.month, 1, tzinfo=cst).timestamp())
+                today = datetime.now(cst)
+                read_times = {}
+                if (selected.year, selected.month) == (today.year, today.month):
+                    today_start = int(datetime(
+                        today.year, today.month, today.day, tzinfo=cst).timestamp())
+                    read_times[str(today_start)] = 0
+                return 200, dict(
+                    errcode=0, baseTime=base_time, readTimes=read_times,
+                    totalReadTime=0, readDays=0)
             if api == "/review/list":
                 return 200, dict(reviewsCnt=1, reviewsHasMore=0, reviews=[dict(review=review())])
             if api in {"/book/underlines", "/book/readreviews"}:

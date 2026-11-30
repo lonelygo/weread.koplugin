@@ -12,7 +12,7 @@ end
 
 local LibraryDB = {}
 LibraryDB.__index = LibraryDB
-local SCHEMA_VERSION = 2
+local SCHEMA_VERSION = 3
 -- Shared by every LibraryDB object in this KOReader process. Rows carrying a
 -- different token came from a crashed/restarted process and can be recovered
 -- immediately without waiting for the same book to be reopened.
@@ -220,6 +220,18 @@ function LibraryDB:open()
             CREATE TABLE IF NOT EXISTS sync_status_meta (
                 name TEXT PRIMARY KEY,
                 value INTEGER NOT NULL
+            ) WITHOUT ROWID
+        ]])
+        -- Keep evidence after a successful POST leaves the retry queue. The
+        -- server's reading statistics come from a separate read-only API.
+        db:exec([[
+            CREATE TABLE IF NOT EXISTS read_time_receipt_days (
+                received_day   TEXT NOT NULL,
+                captured_day   TEXT NOT NULL,
+                book_id        TEXT NOT NULL,
+                online_seconds INTEGER NOT NULL DEFAULT 0,
+                replay_seconds INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (received_day, captured_day, book_id)
             ) WITHOUT ROWID
         ]])
         db:exec([[
@@ -608,7 +620,7 @@ local function claim_database(self, item)
     return self:open()
 end
 
-function LibraryDB:ackReadTime(item)
+function LibraryDB:ackReadTime(item, received_at)
     local db = claim_database(self, item)
     if not db then return false end
     local stmt
@@ -627,19 +639,35 @@ function LibraryDB:ackReadTime(item)
         stmt = nil
         affected = changed_rows(db)
         if affected == 1 and (tonumber(item.elapsed_seconds) or 0) > 0 then
+            local received = received_at or os.time()
+            local seconds = math.floor(tonumber(item.elapsed_seconds))
+            local captured = tonumber(item.created_at) or 0
+            local cst_date = require("weread.lib.read_stats").cst_fmt
+            stmt = db:prepare([[
+                INSERT INTO read_time_receipt_days
+                    (received_day, captured_day, book_id, online_seconds, replay_seconds)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(received_day, captured_day, book_id) DO UPDATE SET
+                    online_seconds=online_seconds+excluded.online_seconds,
+                    replay_seconds=replay_seconds+excluded.replay_seconds
+            ]])
+            stmt:reset():bind(cst_date("%Y-%m-%d", received),
+                captured > 0 and cst_date("%Y-%m-%d", captured) or "",
+                item.book_id, item._fresh_online and seconds or 0,
+                item._fresh_online and 0 or seconds):step()
+            close_statement(stmt)
             stmt = db:prepare([[
                 INSERT INTO sync_status_meta (name, value) VALUES (?, ?)
                 ON CONFLICT(name) DO UPDATE SET value=value+excluded.value
             ]])
             stmt:reset():bind("read_time_receipt_count", 1):step()
-            stmt:reset():bind("read_time_receipt_seconds",
-                math.floor(tonumber(item.elapsed_seconds) or 0)):step()
+            stmt:reset():bind("read_time_receipt_seconds", seconds):step()
             close_statement(stmt)
             stmt = db:prepare([[
                 INSERT INTO sync_status_meta (name, value) VALUES ('read_time_receipt_last', ?)
                 ON CONFLICT(name) DO UPDATE SET value=excluded.value
             ]])
-            stmt:reset():bind(os.time()):step()
+            stmt:reset():bind(received):step()
             close_statement(stmt)
             stmt = nil
         end
@@ -652,6 +680,30 @@ function LibraryDB:ackReadTime(item)
     if not ok then logger.warn("library_db read time ack failed:", err)
     elseif affected == 1 then status_changed(self) end
     return ok and affected == 1
+end
+
+-- No backfill from the v2 lifetime counters: they contain no daily breakdown.
+function LibraryDB:readingTimeReceiptDays(since_ts)
+    local db = self:open()
+    if not db then return nil end
+    local stmt, days = nil, {}
+    local ok = pcall(function()
+        local since = require("weread.lib.read_stats").cst_fmt("%Y-%m-%d", since_ts)
+        stmt = db:prepare([[
+            SELECT received_day, SUM(online_seconds), SUM(replay_seconds)
+              FROM read_time_receipt_days WHERE received_day>=?
+             GROUP BY received_day ORDER BY received_day
+        ]])
+        local row = stmt:reset():bind(since):step()
+        while row do
+            days[#days + 1] = { day = row[1], online_seconds = tonumber(row[2]),
+                replay_seconds = tonumber(row[3]) }
+            row = stmt:step()
+        end
+    end)
+    close_statement(stmt)
+    pcall(function() db:close() end)
+    return ok and days or nil
 end
 
 function LibraryDB:readTimeReceipts()

@@ -303,7 +303,7 @@ local function set_service_failure(times, drop)
     assert(code == 200)
 end
 local function menu_sync() plugin:getOfflineSyncMenuItems()[1].callback() end
-local confirmed_text = "同步完成，微信读书已确认收到全部待传记录。"
+local confirmed_text = "同步完成，全部待传记录均收到微信读书成功回包。"
 
 -- A real transport failure is not inferred from KOReader's stale link flag:
 -- the explicit tap performs a bounded WeRead GET, receives no HTTP response,

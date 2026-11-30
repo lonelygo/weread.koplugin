@@ -369,7 +369,7 @@ if os.getenv("WEREAD_COMPARE_FAILURE") == "1" then
 end
 -- No NetworkConnected event. Exercise the normal heartbeat or an explicit tap.
 local function capture_completion()
-    local expected = "Sync complete. WeRead confirmed the upload."
+    local expected = "Sync complete. WeRead returned success receipts for all pending records."
     local translated = I18n.tr(expected)
     for _, entry in ipairs(UIManager._window_stack) do
         if entry.widget.text == expected or entry.widget.text == translated then

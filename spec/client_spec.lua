@@ -239,8 +239,10 @@ local renew_settings = {
 local renewal_client = Client:new(renew_settings)
 renewal_client.json_encode = function() return "{}" end
 renewal_client.json_decode = function(_, text)
-    return text:find('"succ":1', 1, true)
-        and { succ = 1 } or { succ = 0, errCode = -2012 }
+    local renew_code = tonumber(text:match('"errCode":([%-0-9]+)'))
+    if text:find('"succ":1', 1, true) then return { succ = 1, errCode = renew_code } end
+    if renew_code then return { succ = 0, errCode = renew_code } end
+    return {}
 end
 responses[#responses + 1] = {
     body = '{"succ":1}', code = 200,
@@ -257,9 +259,39 @@ responses[#responses + 1] = {
     body = '{"succ":0,"errCode":-2012}', code = 200,
     headers = { ["set-cookie"] = "wr_skey=XXX-rejected; Path=/" },
 }
-ok = pcall(renewal_client.renew_cookie, renewal_client)
-expect(not ok and renewed_auth.cookies.wr_skey == "XXX-renewed",
+ok, err = pcall(renewal_client.renew_cookie, renewal_client)
+expect(not ok and renewal_client:renewal_failure_reason(err) == "authentication_required"
+    and renewed_auth.cookies.wr_skey == "XXX-renewed",
     "a rejected renewal persisted unconfirmed credentials")
+responses[#responses + 1] = {
+    body = '{"succ":0,"errCode":-12013}', code = 200, headers = {},
+}
+ok, err = pcall(renewal_client.renew_cookie, renewal_client)
+expect(not ok and renewal_client:renewal_failure_reason(err) == "authentication_required",
+    "the observed -12013 renewal expiry was not classified as authentication")
+responses[#responses + 1] = {
+    body = '{"succ":1,"errCode":-12013}', code = 200,
+    headers = { ["set-cookie"] = "wr_skey=XXX-refused; Path=/" },
+}
+ok, err = pcall(renewal_client.renew_cookie, renewal_client)
+expect(not ok and renewal_client:renewal_failure_reason(err) == "authentication_required"
+    and renewed_auth.cookies.wr_skey == "XXX-renewed", "mixed results replaced working credentials")
+responses[#responses + 1] = {
+    body = '{"succ":0,"errCode":-2010}', code = 200, headers = {},
+}
+ok, err = pcall(renewal_client.renew_cookie, renewal_client)
+expect(not ok and renewal_client:renewal_failure_reason(err) == "authentication_required",
+    "the verified -2010 renewal expiry was not classified as authentication")
+responses[#responses + 1] = { body = '{}', code = 200, headers = {} }
+ok, err = pcall(renewal_client.renew_cookie, renewal_client)
+expect(not ok and renewal_client:renewal_failure_reason(err) == "response_unrecognized",
+    "an ambiguous HTTP 200 renewal response requested a new QR login")
+responses[#responses + 1] = {
+    body = '{"succ":0,"errCode":-100}', code = 200, headers = {},
+}
+ok, err = pcall(renewal_client.renew_cookie, renewal_client)
+expect(not ok and renewal_client:renewal_failure_reason(err) == "response_rejected",
+    "an unrelated renewal refusal requested a new QR login")
 
 logs = {}
 local gateway_settings = {
@@ -477,17 +509,30 @@ expect(probe_ok and probe_reason == "verified" and probe_code.renew_attempted
 probe_response = { errCode = -2012, errMsg = "login expired" }
 probe_client.renew_cookie = function()
     renewals = renewals + 1
-    error("renewal rejected")
+    error("weread_renewal_failure:authentication_required, error_code=-12013")
 end
 probe_ok, probe_reason, probe_code = probe_client:renew_probe_sync("book")
 expect(not probe_ok and probe_reason == "authentication_required"
     and probe_code.renew_attempted and not probe_code.auth_renewed
+    and probe_code.renewal_failure_reason == "authentication_required"
     and renewals == 2,
     "a rejected renewal authorized the outbox")
-probe_client.renew_cookie = function() error("HTTP nil, content_type=unknown, body_bytes=0") end
-probe_ok, probe_reason = probe_client:renew_probe_sync("book")
-expect(not probe_ok and probe_reason == "service_unreachable",
-    "a lost connection during renewal was reported as login refused")
+for _, failure in ipairs({
+    { "timeout", "service_unreachable" },
+    { "HTTP nil, content_type=unknown, body_bytes=0", "service_unreachable" },
+    { "HTTP 429, content_type=application/json, body_bytes=0", "service_busy" },
+    { "HTTP 503, content_type=text/html, body_bytes=0", "service_busy" },
+    { "HTTP 401, content_type=application/json, body_bytes=0", "authentication_required" },
+    { "HTTP 403, content_type=application/json, body_bytes=0", "authentication_required" },
+    { "weread_renewal_failure:response_unrecognized", "response_unrecognized" },
+    { "weread_renewal_failure:response_rejected, error_code=-100", "response_rejected" },
+}) do
+    probe_client.renew_cookie = function() error(failure[1]) end
+    probe_ok, probe_reason, probe_code = probe_client:renew_probe_sync("book")
+    expect(not probe_ok and probe_reason == failure[2]
+        and probe_code.renewal_failure_reason == failure[2],
+        failure[1] .. " renewal failure was misclassified as " .. tostring(probe_reason))
+end
 probe_response = { errCode = -2010, errMsg = "user missing" }
 probe_ok, probe_reason, probe_code = probe_client:probe_sync("book")
 expect(not probe_ok and probe_reason == "authentication_required"

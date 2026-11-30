@@ -53,8 +53,17 @@ local view = require("weread.ui.sync_status")
 local uploads = 0
 local shown_message
 view.settings = { get = function(_self, _key, default) return default end }
+view.settings.is_api_configured = function() return true end
 local retry_ids, handled_ids = {}, {}
+local account_key = "account-a"
 view.library_db = {
+    accountKey = function() return account_key end,
+    readingTimeReceiptDays = function()
+        return {
+            { day = "2026-11-28", online_seconds = 30, replay_seconds = 0 },
+            { day = "2026-12-01", online_seconds = 60, replay_seconds = 30 },
+        }
+    end,
     readTimeReceipts = function() return { count = 0 } end,
     retryReadTimeReview = function(_self, record)
         local id = record.id
@@ -71,8 +80,27 @@ view.library_db = {
         return true
     end,
 }
+local ReadStats = require("weread.lib.read_stats")
+local fixed_now = os.time{ year = 2026, month = 12, day = 2, hour = 12 }
+local november = ReadStats.period_start("monthly", fixed_now - 2 * 86400)
+local december = ReadStats.period_start("monthly", fixed_now)
+local read_stats_requests = 0
+view.client = {
+    get_read_stats = function(_self, _mode, base_time)
+        read_stats_requests = read_stats_requests + 1
+        if ReadStats.cst_fmt("%Y-%m", base_time) == "2026-11" then
+            return { errcode = 0, baseTime = november,
+                readTimes = { [november + 27 * 86400] = 0 } }
+        end
+        return { errcode = 0, baseTime = december, readTimes = { [december] = 90 } }
+    end,
+}
 view.safeCallback = function(_, _label, callback) return callback end
 view.showInfo = function(_, message) shown_message = message end
+local busy = false
+view.showBusy = function() busy = true end
+view.closeBusy = function() busy = false end
+view.runOnlineTask = function(_, _label, callback) callback(); return true end
 view.syncOfflineNow = function()
     assert(not opened, "dismiss details before opening any progress choice")
     uploads = uploads + 1
@@ -95,7 +123,9 @@ assert(view:getOfflineSyncStatusText() == "微信读书　待传 8 分钟 · 2 �
 view:showOfflineSyncStatus()
 assert(opened.title == "微信读书同步状态" and opened.body.text:find("480 秒", 1, true))
 assert(opened.body.text:find("待传划线和笔记：2 条", 1, true))
-assert(opened.buttons[1][1].text == "核对记录" and opened.buttons[2][1].text == "关闭"
+assert(opened.buttons[1][1].text == "核对记录"
+    and opened.buttons[1][2].text == "核对云端时长"
+    and opened.buttons[2][1].text == "关闭"
     and opened.buttons[2][2].text == "立即上传" and #opened.buttons == 2)
 opened.buttons[2][1].callback()
 assert(not opened and uploads == 0)
@@ -103,6 +133,71 @@ view:showOfflineSyncStatus()
 assert(opened.buttons[2][2].enabled)
 opened.buttons[2][2].callback()
 assert(not opened and uploads == 1)
+
+view:showReadingTimeReconciliation(fixed_now)
+assert(not busy and opened.title == "阅读时长入账核对")
+assert(opened.body.text:find("2026-11-28", 1, true)
+    and opened.body.text:find("本机回执 30 秒", 1, true)
+    and opened.body.text:find("云端全设备 0 秒", 1, true),
+    "a success receipt was incorrectly presented as cloud credit")
+assert(opened.body.text:find("2026-12-01", 1, true)
+    and opened.body.text:find("在线 1 分钟，补传 30 秒", 1, true)
+    and opened.body.text:find("云端全设备 1 分钟", 1, true),
+    "month-boundary receipt comparison is incomplete")
+assert(opened.body.text:find("2026-12-02", 1, true)
+    and opened.body.text:find("云端无可用日明细", 1, true)
+    and opened.body.text:find("按天统计所有设备的时长", 1, true),
+    "sparse cloud data was shown as a proven zero or exact attribution")
+opened.buttons[1][1].callback()
+
+local deferred
+view.runOnlineTask = function(_, _label, callback) deferred = callback; return true end
+view:showReadingTimeReconciliation(fixed_now)
+assert(busy and deferred, "comparison did not defer the network read")
+local requests_before_switch = read_stats_requests
+account_key = "account-b"
+deferred()
+assert(not busy and not opened and read_stats_requests == requests_before_switch,
+    "old account issued a cloud request or displayed results after account switch")
+account_key = "account-a"
+view.runOnlineTask = function(_, _label, callback) callback(); return true end
+view.client.get_read_stats = function() error("HTTP 500 private-token-material") end
+view:showReadingTimeReconciliation(fixed_now)
+assert(opened.body.text:find("云端统计读取失败", 1, true)
+    and not opened.body.text:find("private-token-material", 1, true)
+    and not opened.body.text:find("扫码", 1, true),
+    "cloud failure leaked raw details or asked for a QR code")
+opened.buttons[1][1].callback()
+view.client.get_read_stats = function(_self, _mode, base_time)
+    if ReadStats.cst_fmt("%Y-%m", base_time) == "2026-11" then
+        return { errcode = 0, baseTime = november,
+            readTimes = { [november + 27 * 86400] = 0 } }
+    end
+    return { errcode = 0, baseTime = december, readTimes = { [december] = 90 } }
+end
+
+local invalid_cloud_replies = {
+    { errcode = 9, baseTime = december, readTimes = { [december] = 0 } },
+    { errcode = 0, baseTime = november, readTimes = { [december] = 0 } },
+    { errcode = 0, baseTime = december, readTimes = { [december] = -30 } },
+    { errcode = 0, baseTime = december, readTimes = { [december] = 0 / 0 } },
+    { errcode = 0, baseTime = december, readTimes = { invalid = 30 } },
+    { errcode = 0, baseTime = december, readTimes = { [november] = 30 } },
+}
+for _i, invalid in ipairs(invalid_cloud_replies) do
+    view.client.get_read_stats = function(_self, _mode, base_time)
+        if ReadStats.cst_fmt("%Y-%m", base_time) == "2026-11" then
+            return { errcode = 0, baseTime = november, readTimes = {} }
+        end
+        return invalid
+    end
+    view:showReadingTimeReconciliation(fixed_now)
+    assert(opened.body.text:find("2026-12-01", 1, true)
+        and opened.body.text:find("云端统计读取失败", 1, true)
+        and not opened.body.text:find("云端全设备", 1, true),
+        "invalid cloud period or bucket was accepted")
+    opened.buttons[1][1].callback()
+end
 
 status.pending_seconds, status.pending_progress, status.unlocated_annotations = 1930, 1, 2
 review_books = {{ title = "山谷来信", seconds = 1930, segments = 65, annotations = 2, progress = true,
@@ -144,7 +239,8 @@ package.loaded["ui/uimanager"]:close(opened)
 status.state = "unknown"
 assert(view:getOfflineSyncStatusText() == "微信读书　有记录待核对")
 view:showOfflineSyncStatus()
-assert(opened.buttons[1][1].text == "核对记录" and #opened.buttons == 2)
+assert(opened.buttons[1][1].text == "核对记录"
+    and opened.buttons[1][2].text == "核对云端时长" and #opened.buttons == 2)
 opened.buttons[1][1].callback()
 assert(opened.title == "待传记录明细")
 opened.buttons[1][2].callback()
@@ -167,12 +263,19 @@ opened.ok_callback()
 assert(handled_ids[1] == 1 and status.review_records[1].id == 2,
     "mark handled removed the wrong review record")
 view:showManualSyncResult("uploaded_with_review", status)
-assert(shown_message:find("新记录已上传", 1, true)
+assert(shown_message:find("新记录已收到成功回包", 1, true)
     and shown_message:find("待核对记录：3 条", 1, true),
     "mixed manual result hid confirmed or held work")
 status.newly_confirmed_seconds = 30
 view:showManualSyncResult("partial", status)
-assert(shown_message:find("已确认部分记录", 1, true) and shown_message:find("新确认时长　30 秒", 1, true))
+assert(shown_message:find("部分记录已收到成功回包", 1, true)
+    and shown_message:find("收到成功回包的时长　30 秒", 1, true))
+package.loaded.gettext.current_lang = "en"
+view:showManualSyncResult("partial", status)
+assert(shown_message:find("Reading%-time success receipts during this sync: 30 s")
+    and not shown_message:find("confirmed during", 1, true),
+    "English fallback still described a request receipt as cloud credit")
+package.loaded.gettext.current_lang = "zh_CN"
 status.state, status.pending_seconds, status.pending_annotations = "review", 0, 0
 status.pending_progress, status.unknown_seconds, status.unknown_annotations = 0, 0, 0
 assert(view:getOfflineSyncStatusText() == "微信读书　有记录需处理")

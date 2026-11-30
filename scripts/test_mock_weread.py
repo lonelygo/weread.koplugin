@@ -163,6 +163,17 @@ class MockTests(unittest.TestCase):
         for key in ("progress", "read_reports", "annotation_writes", "bookmarks", "private_reviews"):
             self.assertEqual(after[key], before[key])
 
+    def test_read_stats_are_month_normalized_and_do_not_credit_reports(self):
+        before = self.gateway("/readdata/detail", mode="monthly", baseTime=1793462400)[1]
+        self.assertEqual(before["errcode"], 0)
+        self.assertEqual(before["baseTime"], 1793462400)
+        self.assertIsInstance(before["readTimes"], dict)
+        payload = dict(b=weread_e(BOOK_ID), c=weread_e(1), ci=1,
+                       co=120, pr=25, rt=30)
+        self.assertEqual(self.request("/web/book/read", payload)[1]["succ"], 1)
+        after = self.gateway("/readdata/detail", mode="monthly", baseTime=1793462400)[1]
+        self.assertEqual(after, before)
+
     def test_readonly_progress_probe_can_drop_transport_without_mutation(self):
         before = self.request("/__state")[1]
         self.request("/__control", dict(

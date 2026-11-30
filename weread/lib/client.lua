@@ -12,6 +12,7 @@ if not ok_json then
 end
 
 local DEFAULT_TIMEOUT_SECONDS = 15
+local RENEWAL_FAILURE_PREFIX = "weread_renewal_failure:"
 local Client = {}
 Client.__index = Client
 
@@ -572,8 +573,18 @@ function Client:renew_cookie(options)
         persist_response_cookies = false,
         timeout = options.timeout,
     })
-    if not WeRead.is_success_response(result) then
-        error("Cookie renewal response did not include succ=1")
+    local kind, failure_code = RemoteProgress.response_error(result)
+    if kind or not WeRead.is_success_response(result) then
+        -- -12013 is the renewal endpoint's observed authorization-expired
+        -- response. Keep it scoped to renewal: the same numeric code has not
+        -- been verified as an authentication signal for unrelated endpoints.
+        if tonumber(failure_code) == -12013 then kind = "authentication" end
+        local reason = kind == "authentication" and "authentication_required"
+            or kind == "rejected" and "response_rejected"
+            or "response_unrecognized"
+        local suffix = failure_code ~= nil
+            and (", error_code=" .. tostring(failure_code)) or ""
+        error(RENEWAL_FAILURE_PREFIX .. reason .. suffix, 0)
     end
     local updates = {}
     local set_cookie = header_value(resp_headers, "set-cookie")
@@ -593,6 +604,16 @@ function Client:renew_cookie(options)
     end
     self.settings:update_auth(updates, { replace_cookies = true })
     return result, code, resp_headers
+end
+
+-- Convert a failed renew_cookie pcall result into the same stable reason set
+-- used by read-only probes. Callers that own retry/UI policy (including
+-- ReadReport) can preserve the distinction without inspecting error text.
+function Client:renewal_failure_reason(err)
+    local message = tostring(err or "")
+    local typed = message:match(RENEWAL_FAILURE_PREFIX .. "([%w_]+)")
+    if typed then return typed end
+    return RemoteProgress.request_reason(message)
 end
 
 function Client:gateway(api_name, params)
@@ -708,13 +729,10 @@ end
 function Client:renew_probe_sync(book_id)
     local renewed, err = pcall(self.renew_cookie, self, { timeout = { 3, 6 } })
     if not renewed then
-        local message = tostring(err)
-        local reason = "authentication_required"
-        if message:match("HTTP%s+[%w]+") or message:find("invalid_json_response:", 1, true) then
-            reason = RemoteProgress.request_reason(message)
-        end
+        local reason = self:renewal_failure_reason(err)
         return false, reason, {
             renew_attempted = true, auth_renewed = false,
+            renewal_failure_reason = reason,
         }
     end
     local verified, reason, auth_code = self:probe_sync(book_id)

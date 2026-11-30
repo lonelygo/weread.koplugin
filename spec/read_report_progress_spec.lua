@@ -226,6 +226,28 @@ test("HTTP 200 login expiry at session entry preserves elapsed time", function()
     eq(result.write_attempted, false, "elapsed write remained pending")
 end)
 
+test("late reader worker cannot restore an earlier login's session", function()
+    local report = fixture()
+    local key, updates, contexts = "old-test-key", 0, 0
+    report.settings.get = function(_, name, default)
+        if name == "account" then return { user_vid = "same-test-reader" } end
+        if name == "api_key" then return key end
+        return default
+    end
+    report.settings.update_auth = function() updates = updates + 1 end
+    report._context_fingerprint = function() return "same-book" end
+    report._persist_context = function() contexts = contexts + 1 end
+    report._apply_queued_outcome = function() return false end
+    local job = { book_id = "book", auth_fingerprint = report:_auth_fingerprint(),
+        context_fingerprint = report:_context_fingerprint("book") }
+    key = "new-test-key"
+    local old_response = { auth = {}, auth_renewed = true, book = {} }
+    report:_apply_job_outcome(job, old_response)
+    eq(updates, 0, "old credentials discarded")
+    eq(contexts, 0, "old reader context discarded")
+    eq(old_response.auth_renewed, false, "current login was not renewed by stale worker")
+end)
+
 test("forced historical context uses fresh cloud location and cached catalog", function()
     local report = fixture()
     cached_catalog = {

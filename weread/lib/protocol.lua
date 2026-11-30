@@ -5,7 +5,7 @@ local WeRead = {}
 
 WeRead.USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0"
 WeRead.DEFAULT_READER_TOKEN = "3c5c8717f3daf09iop3423zafeqoi"
-WeRead.SKILL_VERSION = "1.0.5"
+WeRead.SKILL_VERSION = "1.0.6"
 
 function WeRead.is_success_response(result, field)
     if type(result) ~= "table" then

@@ -214,6 +214,7 @@ function M:_installCatalogPageTurns(book_id)
 end
 
 function M:onReaderReady()
+    self._weread_close_captured = nil
     self._reader_session_gen = (self._reader_session_gen or 0) + 1
     local perf = PluginUtil.reader_open_perf
     local opened = perf("reader_ready_begin", nil, "session=", self._reader_session_gen)
@@ -393,18 +394,46 @@ function M:onPosUpdate()
     if self._refreshAnnotationOverlay then self:_refreshAnnotationOverlay() end
 end
 
+local function shutdown_call(target, method, ...)
+    if not target or type(target[method]) ~= "function" then return end
+    local ok, err = pcall(target[method], target, ...)
+    if not ok and type(logger.warn) == "function" then
+        logger.warn("shutdown callback failed:", method, log_error(err))
+    end
+end
+
+function M:_captureWeReadCloseState(reason)
+    if self._weread_close_captured then return false end
+    self._weread_close_captured = true
+    shutdown_call(self.progress_sync, "on_close_document")
+    shutdown_call(self, "_captureLocalAnnotationSnapshot")
+    shutdown_call(self.read_report, "on_close_document", {
+        handoff = true,
+        reason = reason or "reader_closed_handoff",
+    })
+    return true
+end
+
 function M:onCloseDocument()
     -- Capture the immutable local position while the document is still alive.
-    -- The network upload is scheduled; stopping ReadReport below also frees any
-    -- in-flight report slot before that scheduled upload begins.
-    self.progress_sync:on_close_document()
-    self:_captureLocalAnnotationSnapshot()
+    -- Exit/Restart may already have performed this exact durable boundary.
+    self:_captureWeReadCloseState("reader_closed_handoff")
     self._reader_session_gen = (self._reader_session_gen or 0) + 1
     self.downloader:cancelPrefetch("document_closed")
     if self._cancelUnifiedAnnotationSync then self:_cancelUnifiedAnnotationSync() end
     self._annotation_pending_prefetch = nil
     self._annotation_context = nil
     self._current_weread_book_id = nil
+    if self.offline_annotations then
+        -- These delayed retries capture the annotation coordinator, whose
+        -- document/session closures capture this ReaderUI. The next visible
+        -- plugin instance will drain the same durable rows from LibraryDB.
+        self.offline_annotations:_cancel_retry()
+        self.offline_annotations:_cancel_source_retry()
+        self.offline_annotations.source_repair_pending = nil
+        self.offline_annotations.live_book = nil
+        self.offline_annotations.live_account = nil
+    end
     self:_teardownThoughtInterception()
     self:_teardownXPointerOverlayPrototype()
     self:_removeReaderHighlightTapGuard()
@@ -419,8 +448,7 @@ function M:onCloseDocument()
         self._orig_onEndOfBook = nil
     end
 
-    self.read_report:on_close_document()
-    if self.offline_sync:deactivate() then
+    if not self._weread_shutdown and self.offline_sync:deactivate() then
         -- ReaderUI:showFileManager may reuse an existing manager.
         local module = package.loaded["apps/filemanager/filemanager"]
         local manager = type(module) == "table" and module.instance
@@ -428,6 +456,53 @@ function M:onCloseDocument()
             manager.weread.offline_sync:activate()
         end
     end
+end
+
+-- Exit and Restart are delivered before ReaderUI schedules CloseDocument on
+-- the next tick. UIManager:quit then clears every scheduled task, so plugin
+-- jobs must release their own callbacks and child processes while that event
+-- loop still exists. This is deliberately idempotent: Restart and Exit can
+-- both be observed, and the later CloseDocument must not bill the same active
+-- interval again.
+function M:_shutdownWeRead(reason)
+    if self._weread_shutdown then return false end
+    self._weread_shutdown = true
+    reason = reason or "exit"
+
+    if self.ui and self.ui.document then
+        self:_captureWeReadCloseState(reason)
+    else
+        shutdown_call(self.read_report, "stop", reason)
+    end
+
+    self._reader_session_gen = (self._reader_session_gen or 0) + 1
+    shutdown_call(self.qr_login, "cancel")
+    shutdown_call(self.downloader, "cancelPrefetch", reason)
+    shutdown_call(self, "_cancelUnifiedAnnotationSync")
+
+    -- Retry closures capture the coordinator, which in turn captures the
+    -- ReaderUI plugin. Their durable rows remain in LibraryDB. An annotation
+    -- write interrupted after launch is recovered as "unknown" on the next
+    -- start instead of being replayed blindly.
+    shutdown_call(self.offline_annotations, "_cancel_retry")
+    shutdown_call(self.offline_annotations, "_cancel_source_retry")
+    shutdown_call(self.prefetch_worker, "cancel", nil, reason)
+
+    -- Deactivate first so late callbacks fail their generation/ownership
+    -- checks. The worker cancellation is cooperative; KOReader is still in
+    -- its event loop here and no unrelated process is killed.
+    shutdown_call(self.offline_sync, "deactivate")
+    shutdown_call(self.offline_sync and self.offline_sync.worker,
+        "cancel", nil, reason)
+    return false
+end
+
+function M:onExit()
+    return self:_shutdownWeRead("exit")
+end
+
+function M:onRestart()
+    return self:_shutdownWeRead("restart")
 end
 
 function M:onNetworkConnected()

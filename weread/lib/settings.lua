@@ -7,6 +7,12 @@ local lfs = require("libs/libkoreader-lfs")
 local Settings = {}
 Settings.__index = Settings
 
+-- FileManager and ReaderUI each construct the plugin, but KOReader's
+-- LuaSettings:open() returns a separate in-memory table every time. Reuse the
+-- store inside this process so an older surface cannot later flush stale
+-- credentials over a QR login completed on the active surface.
+local stores = setmetatable({}, { __mode = "v" })
+
 local function sync_status_changed(self, key)
     if key ~= "account" then return end
     local ok, SyncStatus = pcall(require, "weread.lib.sync_status")
@@ -150,7 +156,11 @@ function Settings:new()
         mock_endpoint = mock_endpoint,
         collection_name = name,
     }
-    obj.store = LuaSettings:open(obj.settings_file)
+    obj.store = stores[obj.settings_file]
+    if not obj.store then
+        obj.store = LuaSettings:open(obj.settings_file)
+        stores[obj.settings_file] = obj.store
+    end
     if mock_endpoint then
         obj.store:saveSetting("auth_schema_version", Settings.AUTH_SCHEMA_VERSION)
         obj.store:saveSetting("api_key", "mock-api-key")

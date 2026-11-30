@@ -2,6 +2,7 @@ local Content = require("weread.lib.content")
 local WeRead = require("weread.lib.protocol")
 local PositionMapper = require("weread.lib.position_mapper")
 local RemoteProgress = require("weread.lib.remote_progress")
+local WorkerSettings = require("weread.lib.worker_settings")
 
 local logger = require("weread.lib.logger").scoped("ReadReport")
 
@@ -666,18 +667,23 @@ function ReadReport:on_resume()
     return self:maybe_start("resume")
 end
 
-function ReadReport:on_close_document()
+function ReadReport:on_close_document(options)
+    options = options or {}
     self:_capture_active_time(nil, {
         flush_online = true,
         handoff_due = true,
     })
     local config = self:_config()
-    if config.report_on_open ~= false or config.mode == "auto" then
-        self:stop("document_closed")
+    if options.handoff == true
+        or config.report_on_open ~= false or config.mode == "auto" then
+        self:stop(options.reason or "document_closed")
         self.current_book_id = nil
         self.current_book_title = nil
         self.current_book_source = nil
-        if self.library_db
+        -- A closing ReaderUI must never arm work on itself. The durable queue
+        -- is owned by the FileManager plugin after lifecycle handoff. Calls
+        -- without handoff retain the legacy standalone/background behavior.
+        if options.handoff ~= true and self.library_db
             and type(self.library_db.nextReadTime) == "function"
             and self.library_db:nextReadTime() then
             self:maybe_start("offline_queue")
@@ -1068,19 +1074,7 @@ function ReadReport:_renewal_allowed()
 end
 
 function ReadReport:_auth_fingerprint()
-    local cookies = self.settings:get("cookies", {}) or {}
-    local keys = {}
-    for key in pairs(cookies) do
-        keys[#keys + 1] = tostring(key)
-    end
-    table.sort(keys)
-    local parts = {}
-    for _i, key in ipairs(keys) do
-        parts[#parts + 1] = key .. "=" .. tostring(cookies[key])
-    end
-    parts[#parts + 1] = "ticket=" .. tostring(self.settings:get("wr_ticket", ""))
-    parts[#parts + 1] = "wrpa=" .. tostring(self.settings:get("wr_wrpa", ""))
-    return table.concat(parts, ";")
+    return WorkerSettings.fingerprint(self.settings)
 end
 
 function ReadReport:_context_fingerprint(book_id)
@@ -1290,8 +1284,10 @@ end
 function ReadReport:_apply_job_outcome(job, outcome)
     local book_id = job.book_id
     if type(outcome) == "table" then
+        local same_login = self:_auth_fingerprint() == job.auth_fingerprint
         if type(outcome.auth) == "table" then
-            if self:_auth_fingerprint() ~= job.auth_fingerprint then
+            if not same_login then
+                outcome.auth_renewed = false
                 log("info", "skip renewed auth write-back: parent auth changed during job")
             else
                 local ok, err = pcall(function()
@@ -1307,7 +1303,7 @@ function ReadReport:_apply_job_outcome(job, outcome)
                 end
             end
         end
-        if type(outcome.book) == "table" then
+        if same_login and type(outcome.book) == "table" then
             if self:_context_fingerprint(book_id) ~= job.context_fingerprint then
                 log("info", "skip report context write-back: parent record changed during job")
             else
@@ -1335,9 +1331,10 @@ function ReadReport:_apply_queued_outcome(queued, outcome)
     end
     if queued and self.library_db then
         if accepted and type(self.library_db.ackReadTime) == "function" then
-            settled = self.library_db:ackReadTime(queued)
+            local received_at = self.now()
+            settled = self.library_db:ackReadTime(queued, received_at)
             if settled then
-                require("weread.lib.sync_status").noteAck(self, self.now())
+                require("weread.lib.sync_status").noteAck(self, received_at)
                 local current_account = type(self.library_db.accountKey) == "function"
                     and self.library_db:accountKey() or queued.account_key
                 if queued._fresh_online
@@ -1505,6 +1502,9 @@ function ReadReport:_run_pipeline(book_id, opts)
             self.client.renew_cookie, self.client)
         outcome.auth_renewed = renewed
             and WeRead.is_success_response(result_body) or false
+        if not renewed then
+            outcome.renewal_failure_reason = self.client:renewal_failure_reason(result_body)
+        end
     end
 
     local function send(book)

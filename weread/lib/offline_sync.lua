@@ -373,10 +373,10 @@ function Sync:_probeRenewalAllowed(account, fingerprint)
         or self.now() - last.at >= PROBE_RENEWAL_COOLDOWN_SECONDS
 end
 
-function Sync:_noteProbeRenewal(account, fingerprint)
+function Sync:_noteProbeRenewal(account, fingerprint, failure_reason)
     last_probe_renewal = {
         at = self.now(), account = account, fingerprint = fingerprint,
-        data_dir = self.plugin.library_db.data_dir,
+        data_dir = self.plugin.library_db.data_dir, failure_reason = failure_reason,
     }
 end
 
@@ -531,8 +531,8 @@ function Sync:_probe(account, book_id)
     local client = self.plugin.client
     local auth_fingerprint = WorkerSettings.fingerprint(
         self.plugin.settings)
-    local allow_renewal = self:_probeRenewalAllowed(
-        account, auth_fingerprint)
+    local allow_renewal = self:_probeRenewalAllowed(account, auth_fingerprint)
+    local previous_failure = not allow_renewal and last_probe_renewal.failure_reason
     local function inline_probe(can_renew)
         return probe_with_optional_renewal(
             client, book_id, can_renew == true, false)
@@ -604,7 +604,12 @@ function Sync:_probe(account, book_id)
         if renew_attempted then
             self:_noteProbeRenewal(account,
                 auth_merge_failed and auth_fingerprint
-                    or WorkerSettings.fingerprint(self.plugin.settings))
+                    or WorkerSettings.fingerprint(self.plugin.settings), not verified and failure_reason or nil)
+        elseif previous_failure and failure_reason == "authentication_required"
+            and tonumber(value.auth_code) == -2012 then
+            -- A cooldown defers renewal; the repeated access-cookie expiry
+            -- says nothing new about why the last renewal did not finish.
+            failure_reason = previous_failure
         end
         if verified then
             self:_confirmConnection(account)
@@ -746,7 +751,8 @@ function Sync:gate(kind, context)
             elseif time_row and error_kind == "context" then
                 attempt.row_reason = "time_position_pending"
             elseif error_kind == "authentication" then
-                attempt.failure = outcome.auth_renewed and "login_renewed" or "authentication_required"
+                attempt.failure = outcome.auth_renewed and "login_renewed"
+                    or outcome.renewal_failure_reason or "authentication_required"
             elseif error_kind == "rate_limited" then
                 attempt.failure = "service_busy"
             elseif error_kind == "transport" and outcome.write_attempted == false then

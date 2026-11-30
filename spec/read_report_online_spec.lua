@@ -363,4 +363,14 @@ assert(expired.error_kind == "authentication" and expired.write_attempted,
     "definitive authentication refusal was quarantined as an unknown write")
 assert(renewals == 2 and not expired.renew_attempted)
 
+report.client.renew_cookie = function() error("timeout") end
+report.client.renewal_failure_reason = function(_, err)
+    assert(err:match("timeout"))
+    return "service_unreachable"
+end
+local interrupted = report:_run_pipeline("book", { allow_renewal = true })
+assert(not interrupted.accepted and interrupted.error_kind == "authentication"
+    and interrupted.renewal_failure_reason == "service_unreachable",
+    "temporary renewal failure lost its network reason")
+
 print("read_report_online_spec: fresh exact delivery, replay isolation and receipts passed")

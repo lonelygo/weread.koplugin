@@ -10,6 +10,9 @@ local function auth_fingerprint(settings)
     for _, key in ipairs(keys) do
         parts[#parts + 1] = key .. "=" .. tostring(cookies[key])
     end
+    local account = settings:get("account", {}) or {}
+    parts[#parts + 1] = "account=" .. tostring(account.user_vid or "")
+    parts[#parts + 1] = "api_key=" .. tostring(settings:get("api_key", ""))
     parts[#parts + 1] = "ticket=" .. tostring(settings:get("wr_ticket", ""))
     parts[#parts + 1] = "wrpa=" .. tostring(settings:get("wr_wrpa", ""))
     return table.concat(parts, ";")

@@ -147,11 +147,12 @@ expect(status_text == gesture_text, "menu and gesture show the same report statu
 config.mode = "auto"
 report_status = {
     running = true, count = 3, target_book_title = "Auto Book",
-    last_time = 12345, last_error = "offline",
+    last_time = 12345, last_error = "offline", confirmed_seconds = 90,
 }
 host:onShowWeReadReportStatus()
 expect(status_text == "Report book: Auto: Auto Book\nStatus: Running\nReported: 3 times, last: "
-        .. os.date("%H:%M:%S", report_status.last_time) .. "\nLast error: offline",
+        .. os.date("%H:%M:%S", report_status.last_time)
+        .. "\nReading-time success receipts: 90 s\nLast error: offline",
     "status gesture preserves the live automatic target, report time, and last error")
 
 print(("read_report_picker_spec: %d checks"):format(checks))

@@ -254,6 +254,31 @@ local after_reader_seconds = plugin.library_db:readTimeStatus().pending
 assert(after_reader_seconds == 1900,
     "reader did not consume exactly one confirmed historical segment")
 
+plugin:showOfflineSyncStatus()
+local receipt_status
+wait_for("receipt status button", function()
+    local top = UIManager._window_stack[#UIManager._window_stack]
+    receipt_status = top and top.widget
+    return receipt_status and receipt_status.getButtonById
+        and receipt_status:getButtonById("reconcile_time")
+end)
+local reconcile_button = assert(receipt_status:getButtonById("reconcile_time"))
+reconcile_button.callback()
+local reconciliation
+wait_for("cloud reading-time reconciliation", function()
+    local top = UIManager._window_stack[#UIManager._window_stack]
+    reconciliation = top and top.widget
+    local body = reconciliation and reconciliation._added_widgets
+        and reconciliation._added_widgets[1]
+    local text = body and (body.text or (body.text_widget and body.text_widget.text))
+    return type(text) == "string"
+        and text:find("本机回执 30 秒", 1, true)
+        and text:find("云端全设备 0 秒", 1, true)
+end)
+UIManager:forceRePaint()
+Screen:shot(root .. "/evidence/time-reconciliation-local30-cloud0.png")
+UIManager:close(reconciliation)
+
 reader():onClose()
 wait_for("reader closed", function() return ReaderUI.instance == nil end)
 FileManager:showFiles(root .. "/books")

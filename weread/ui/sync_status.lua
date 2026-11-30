@@ -1,10 +1,12 @@
 local PluginUtil = require("weread.lib.plugin_util")
+local ReadStats = require("weread.lib.read_stats")
 local SyncStatus = require("weread.lib.sync_status")
 local _ = PluginUtil.tr
 local T = PluginUtil.T
 
 local M = {}
 local addStatusText
+local DAY_SECONDS = 24 * 60 * 60
 
 local function confirmedTime(timestamp)
     local date = os.date("%Y-%m-%d", timestamp)
@@ -52,7 +54,7 @@ function M:getOfflineSyncStatusText()
 end
 
 local result_messages = {
-    uploaded = "Sync complete. WeRead confirmed the upload.",
+    uploaded = "Sync complete. WeRead returned success receipts for all pending records.",
     empty = "No records are waiting to upload.",
     matched = "Reading progress matches WeRead. Nothing to upload.",
     offline = "Offline. Pending records stay on this device.",
@@ -71,11 +73,11 @@ local result_messages = {
     unknown = "The upload result is uncertain. Check these records in WeRead before retrying.",
     conflict = "Sync paused. Choose which reading progress to keep to continue.",
     pending = "Pending records are saved. Open Review records for details by book.",
-    partial = "WeRead confirmed part of the upload. The remaining records are listed below.",
+    partial = "Part of the upload received success receipts. The remaining records are listed below.",
     locate_annotations = "The remaining annotations need a location. Review records shows the book and reason.",
     login_renewed = "WeRead renewed the login. Pending records will be tried again.",
     time_position_pending = "Reading time is saved. The book's current cloud position could not be confirmed.",
-    uploaded_with_review = "New records were uploaded. Some earlier records still need review.",
+    uploaded_with_review = "New uploads received success receipts. Some earlier records still need review.",
     review = "Some records need review before they can be handled.",
     unavailable = "Sync status unavailable",
 }
@@ -89,7 +91,7 @@ function M:showManualSyncResult(reason, status)
     status = status or SyncStatus.get(self)
     local message = _(result_messages[reason] or result_messages.pending)
     if (status.newly_confirmed_seconds or 0) > 0 then
-        message = message .. "\n" .. T(_("Reading time confirmed during this sync: %1 s"), status.newly_confirmed_seconds)
+        message = message .. "\n" .. T(_("Reading-time success receipts during this sync: %1 s"), status.newly_confirmed_seconds)
     end
     if status.available and (status.state == "pending" or status.state == "unknown" or status.state == "conflict") then
         if status.pending_seconds > 0 and self.settings:get("read_report", {}).enabled ~= true then
@@ -163,6 +165,166 @@ local function details(status, db)
     local last = lastAttemptText(db)
     if last then lines[#lines + 1] = last end
     return table.concat(lines, "\n")
+end
+
+local function duration(seconds)
+    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+    if seconds < 60 then return T(_("%1 s"), seconds) end
+    local hours = math.floor(seconds / 3600)
+    local minutes = math.floor(seconds % 3600 / 60)
+    local parts = {}
+    if hours > 0 then parts[#parts + 1] = T(_("%1 h"), hours) end
+    if minutes > 0 then parts[#parts + 1] = T(_("%1 min"), minutes) end
+    if seconds % 60 > 0 then parts[#parts + 1] = T(_("%1 s"), seconds % 60) end
+    return table.concat(parts, " ")
+end
+
+local function recentDays(now)
+    local days, months = {}, {}
+    for offset = 6, 0, -1 do
+        local timestamp = now - offset * DAY_SECONDS
+        local day = ReadStats.cst_fmt("%Y-%m-%d", timestamp)
+        local month = ReadStats.cst_fmt("%Y-%m", timestamp)
+        days[#days + 1] = { day = day, month = month }
+        months[month] = ReadStats.period_start("monthly", timestamp)
+    end
+    local ordered_months = {}
+    for month, base_time in pairs(months) do
+        ordered_months[#ordered_months + 1] = { month = month, base_time = base_time }
+    end
+    table.sort(ordered_months, function(left, right) return left.base_time < right.base_time end)
+    return days, ordered_months
+end
+
+local function receiptMap(rows)
+    local mapped = {}
+    for _i, row in ipairs(type(rows) == "table" and rows or {}) do
+        local day = type(row.day) == "string" and row.day or nil
+        if day then
+            mapped[day] = {
+                online_seconds = math.max(0, tonumber(row.online_seconds) or 0),
+                replay_seconds = math.max(0, tonumber(row.replay_seconds) or 0),
+            }
+        end
+    end
+    return mapped
+end
+
+local function cloudDays(client, months)
+    local values, month_state = {}, {}
+    for _i, item in ipairs(months) do
+        local ok, raw = pcall(client.get_read_stats, client, "monthly", item.base_time)
+        local errcode = type(raw) == "table" and tonumber(raw.errcode) or nil
+        local base_time = type(raw) == "table" and tonumber(raw.baseTime) or nil
+        if not ok or type(raw) ~= "table" or (errcode and errcode ~= 0)
+            or not base_time or base_time ~= base_time
+            or math.abs(base_time) == math.huge
+            or ReadStats.cst_fmt("%Y-%m", base_time) ~= item.month then
+            month_state[item.month] = "failed"
+        elseif type(raw.readTimes) ~= "table" then
+            month_state[item.month] = "missing"
+        else
+            local month_values, valid = {}, true
+            for key, seconds in pairs(raw.readTimes) do
+                local timestamp = tonumber(key)
+                local value = tonumber(seconds)
+                if not timestamp or timestamp ~= timestamp or math.abs(timestamp) == math.huge
+                    or timestamp <= 0 or timestamp % 1 ~= 0
+                    or not value or value ~= value or math.abs(value) == math.huge
+                    or value < 0
+                    or ReadStats.cst_fmt("%Y-%m", timestamp) ~= item.month then
+                    valid = false
+                    break
+                else
+                    local day = ReadStats.cst_fmt("%Y-%m-%d", timestamp)
+                    month_values[day] = (month_values[day] or 0) + value
+                end
+            end
+            month_state[item.month] = valid and "available" or "failed"
+            if valid then
+                for day, value in pairs(month_values) do values[day] = value end
+            end
+        end
+    end
+    return values, month_state
+end
+
+local function reconciliationText(days, local_rows, cloud_values, month_state, api_available)
+    local local_by_day = receiptMap(local_rows)
+    local lines = {
+        _("Local receipts are grouped by upload day and are available only after this version was installed."),
+        _("WeRead reports one daily total for all your devices. Compare it before and after an upload to see the change."),
+        "",
+    }
+    for _i, item in ipairs(days) do
+        local local_row = local_by_day[item.day]
+        local local_text
+        if local_row then
+            local total = local_row.online_seconds + local_row.replay_seconds
+            local_text = T(_("local receipt %1 (online %2, replay %3)"),
+                duration(total), duration(local_row.online_seconds), duration(local_row.replay_seconds))
+        else
+            local_text = _("local receipt unavailable")
+        end
+        local cloud_text
+        if not api_available then
+            cloud_text = _("cloud statistics need the official API key")
+        elseif month_state[item.month] == "failed" then
+            cloud_text = _("cloud statistics unavailable")
+        elseif cloud_values[item.day] ~= nil then
+            cloud_text = T(_("cloud all-device %1"), duration(cloud_values[item.day]))
+        else
+            cloud_text = _("cloud daily detail unavailable")
+        end
+        lines[#lines + 1] = T(_("%1  %2 · %3"), item.day, local_text, cloud_text)
+    end
+    return table.concat(lines, "\n")
+end
+
+function M:showReadingTimeReconciliation(now)
+    local account_key = self.library_db and self.library_db:accountKey()
+    if not account_key then
+        self:showInfo(_("Reading-time comparison is unavailable while signed out."))
+        return false
+    end
+    now = tonumber(now) or os.time()
+    local days, months = recentDays(now)
+    local local_rows = self.library_db:readingTimeReceiptDays(now - 7 * DAY_SECONDS)
+    local api_available = self.settings:is_api_configured()
+    self:showBusy(_("Loading cloud reading time..."))
+    local started = self:runOnlineTask(_("Compare cloud reading time"), function()
+        if self.library_db:accountKey() ~= account_key then
+            self:closeBusy()
+            return
+        end
+        local cloud_values, month_state = {}, {}
+        if api_available then
+            cloud_values, month_state = cloudDays(self.client, months)
+        end
+        self:closeBusy()
+        if self.library_db:accountKey() ~= account_key then return end
+        local UIManager = require("ui/uimanager")
+        local dialog
+        dialog = require("ui/widget/buttondialog"):new{
+            title = _("Reading-time comparison"),
+            use_info_style = false,
+            width_factor = 0.88,
+            buttons = {{
+                { id = "close", text = _("Close"), callback = function() UIManager:close(dialog) end },
+            }},
+        }
+        addStatusText(dialog, reconciliationText(
+            days, local_rows, cloud_values, month_state, api_available))
+        UIManager:show(dialog)
+    end, nil, {
+        is_connected = function() return true end,
+        silent_offline = true,
+    })
+    if not started then
+        self:closeBusy()
+        self:showInfo(_("Cloud reading statistics are temporarily unavailable."))
+    end
+    return started
 end
 
 local function reviewText(record, index, total)
@@ -356,15 +518,26 @@ function M:showOfflineSyncStatus()
             end),
         },
     }}
+    local comparison_actions = {}
     if hasRecords(status) then
-        table.insert(buttons, 1, {{
+        comparison_actions[#comparison_actions + 1] = {
             id = "review", text = _("Review records"),
             callback = function()
                 UIManager:close(dialog)
                 self:showPendingSyncReview()
             end,
-        }})
+        }
     end
+    if status.signed_in then
+        comparison_actions[#comparison_actions + 1] = {
+            id = "reconcile_time", text = _("Compare cloud reading time"),
+            callback = function()
+                UIManager:close(dialog)
+                self:showReadingTimeReconciliation()
+            end,
+        }
+    end
+    if #comparison_actions > 0 then table.insert(buttons, 1, comparison_actions) end
     dialog = require("ui/widget/buttondialog"):new{
         title = _("WeRead sync status"),
         use_info_style = false,

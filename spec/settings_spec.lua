@@ -18,6 +18,7 @@ local values = {
     config_loaded = true,
 }
 local flush_count = 0
+local open_count = 0
 local store = {
     readSetting = function(_self, key, default)
         local value = values[key]
@@ -45,6 +46,7 @@ package.preload["luasettings"] = function()
     return {
         open = function(_self, path)
             expect(path == "/settings/weread.lua", "wrong settings file path")
+            open_count = open_count + 1
             return store
         end,
     }
@@ -95,6 +97,10 @@ end
 
 local Settings = require("weread.lib.settings")
 local settings = Settings:new()
+local other_surface = Settings:new()
+
+expect(open_count == 1 and other_surface.store == settings.store,
+    "Reader and FileManager opened independent settings snapshots")
 
 expect(settings.data_dir == "/data/weread", "data directory was wrong")
 expect(settings.cache_dir == "/data/weread/cache", "default cache directory was wrong")
@@ -166,6 +172,15 @@ expect(values.account.name == "new-user" and settings:is_api_configured(),
     "authentication account/API state was wrong")
 expect(settings:is_cookie_configured(),
     "modern wr_gid login cookie was not recognized")
+expect(other_surface:get("cookies").wr_gid == "12345"
+    and other_surface:get("api_key") == "new-key"
+    and other_surface:get("account").name == "new-user",
+    "an existing plugin surface retained credentials from before QR login")
+
+other_surface:merge_set_cookie("wr_skey=XXX-shared-update")
+expect(settings:get("cookies").wr_skey == "XXX-shared-update"
+    and settings:get("cookies").wr_gid == "12345",
+    "a response on the other surface did not merge into the shared login")
 
 expect(settings:set_download_dir("/external/books") == "/external/books",
     "custom download directory was not selected")

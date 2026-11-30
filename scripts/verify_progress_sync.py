@@ -46,7 +46,7 @@ from fetch_weread_epub import (
 GATEWAY_URL = "https://i.weread.qq.com/api/agent/gateway"
 WEB_PROGRESS_URL = "https://weread.qq.com/web/book/getProgress"
 WEB_READ_URL = "https://weread.qq.com/web/book/read"
-SKILL_VERSION = "1.0.5"
+SKILL_VERSION = "1.0.6"
 DEFAULT_READER_TOKEN = "3c5c8717f3daf09iop3423zafeqoi"
 COOKIE_NAMES = ("wr_vid", "wr_skey", "wr_rt", "wr_ql", "wr_pf")
 

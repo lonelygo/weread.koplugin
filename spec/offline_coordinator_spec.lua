@@ -100,7 +100,7 @@ local function fixture()
         end, renew_probe_sync = function()
             state.renew_calls = (state.renew_calls or 0) + 1
             if state.renew_ok == false then
-                return false, "authentication_required", {
+                return false, state.renew_error or "authentication_required", {
                     renew_attempted = true, auth_renewed = false,
                 }
             end
@@ -430,6 +430,27 @@ other_state.account = rejected_state.account
 assert(not other_surface:_probeRenewalAllowed(other_state.account,
     WorkerSettings.fingerprint(other_surface.plugin.settings)),
     "moving from Home to the reader bypassed the renewal cooldown")
+
+do
+    local coordinator, connection, _, advance = fixture()
+    connection.account = "network-interruption"
+    coordinator:activate()
+    advance()
+    connection.queued, connection.probe_book = "book", "book"
+    connection.probe_ok, connection.probe_code = false, -2012
+    connection.probe_reason = "authentication_required"
+    connection.renew_ok, connection.renew_error = false, "service_unreachable"
+    for _ = 1, 2 do
+        coordinator:startManual()
+        advance()
+        local result = connection.job.task({ checkCancelled = function() end })
+        connection.job.on_done({ ok = true, value = result })
+        assert(connection.notices[#connection.notices] == "service_unreachable",
+            "a deferred or interrupted renewal told the reader to scan again")
+    end
+    assert(connection.renew_calls == 1, "repeated tap repeated an uncertain renewal")
+    coordinator:deactivate()
+end
 
 local busy_probe, busy_state, _, busy_step = fixture()
 busy_probe:activate()
