@@ -203,6 +203,40 @@ expect(BookStore.pendingProgress(settings, "book/42")["book/42"].pending_upload_
 write("reading_state.json", { pending_by_account = { alice = false } })
 expect(not next(BookStore.pendingProgress(settings, "book/42")), "invalid pending record appeared in the queue")
 
+-- A power loss can leave a newer split file beside a still-inline settings
+-- record. Reconcile by owner, including an explicit clear before index flush.
+account = "alice"
+local hybrid_ok, split_index = BookStore.save(settings, "hybrid", {
+    pending_upload_account = "alice", pending_upload_position = { percent = 65 },
+}, true)
+expect(hybrid_ok)
+local raw_index = { cache_dir = split_index.cache_dir, pending_by_account = {
+    alice = { pending_upload_account = "alice", pending_upload_position = { percent = 9 } },
+    bob = { pending_upload_account = "bob", pending_upload_position = { percent = 42 },
+        pending_remote_account = "bob", pending_remote_position = { percent = 47 } },
+} }
+indexes.hybrid = raw_index
+expect(BookStore.pendingProgress(settings, "hybrid").hybrid.pending_upload_position.percent == 65,
+    "older inline owner overrode newer split decision")
+account = "bob"
+local hybrid = BookStore.getReading(settings, "hybrid")
+expect(hybrid.pending_upload_position and hybrid.pending_remote_position
+    and BookStore.pendingProgress(settings, "hybrid").hybrid,
+    "partially migrated book hid an owner still present in the settings index")
+BookStore.putReading(settings, "hybrid", hybrid)
+expect(BookStore.getReading(settings, "hybrid").pending_remote_position.percent == 47,
+    "partial migration erased another owner's cloud choice")
+indexes.hybrid = raw_index
+hybrid.pending_upload_account, hybrid.pending_upload_position = nil, nil
+hybrid.pending_remote_account, hybrid.pending_remote_position = nil, nil
+BookStore.putReading(settings, "hybrid", hybrid, true)
+indexes.hybrid = raw_index
+expect(not next(BookStore.pendingProgress(settings, "hybrid"))
+    and not BookStore.getReading(settings, "hybrid").pending_remote_position,
+    "interrupted index flush resurrected an acknowledged owner's choice")
+account = "alice"
+expect(BookStore.getReading(settings, "hybrid").pending_upload_position.percent == 65)
+
 for _, item in pairs(indexes) do
     for _, file in ipairs({ "metadata.json", "reading_state.json", "articles.json" }) do
         os.remove(item.cache_dir .. "/" .. file)

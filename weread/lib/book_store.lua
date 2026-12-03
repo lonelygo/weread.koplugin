@@ -146,6 +146,27 @@ local function collect_pending(accounts, book)
     end
 end
 
+local function has_inline_pending(index)
+    return type(index) == "table" and (index.pending_by_account
+        or index.pending_upload_account or index.pending_remote_account)
+end
+
+-- An interrupted split may have moved just some owners to reading_state.json.
+-- Each owner already represented there has the newest decision for that login.
+local function recover_inline_owners(accounts, index)
+    if not has_inline_pending(index) then return end
+    local inline = index.pending_by_account
+    if type(inline) ~= "table" then
+        inline = {}
+        collect_pending(inline, index)
+    end
+    for owner, pending in pairs(inline) do
+        if accounts[owner] == nil and type(pending) == "table" then
+            accounts[owner] = pending
+        end
+    end
+end
+
 function BookStore.load(settings, book_id, index, reading_only)
     local book = {}
     merge(book, index)
@@ -158,6 +179,7 @@ function BookStore.load(settings, book_id, index, reading_only)
         accounts = {}
         collect_pending(accounts, book)
     end
+    recover_inline_owners(accounts, index)
     book.pending_by_account = nil
     for key in pairs(book) do
         if pending_owner_field(key) then book[key] = nil end
@@ -178,15 +200,6 @@ function BookStore.save(settings, book_id, book, update_pending, original_index,
     local accounts = previous.pending_by_account
     if type(accounts) ~= "table" then
         accounts = {}
-        -- The loaded book only exposes the current login. On the first split,
-        -- keep decisions belonging to the other owners in the raw settings.
-        if type(original_index) == "table" then
-            if type(original_index.pending_by_account) == "table" then
-                merge(accounts, original_index.pending_by_account)
-            else
-                collect_pending(accounts, original_index)
-            end
-        end
         -- In v1.8.0 the position was in reading_state and its account in metadata.
         if previous.pending_upload_position or previous.pending_remote_position then
             local legacy = read_json(dir .. "/metadata.json") or {}
@@ -199,13 +212,18 @@ function BookStore.save(settings, book_id, book, update_pending, original_index,
             collect_pending(accounts, book)
         end
     end
+    recover_inline_owners(accounts, original_index)
     if update_pending then
         local account = current_account(settings)
         if account ~= "" then
-            accounts[account] = nil
             local incoming = {}
             collect_pending(incoming, book)
             accounts[account] = incoming[account]
+            -- A clear must also win over the old index if power is lost before
+            -- the new minimal index reaches disk.
+            if not accounts[account] and has_inline_pending(original_index) then
+                accounts[account] = {}
+            end
         end
     end
 
@@ -303,12 +321,15 @@ function BookStore.pendingProgress(settings, book_id)
         local state = index
         if split then
             local dir = resolved_dir(settings, key, index)
-            state = read_json(dir .. "/reading_state.json") or {}
-            if type(state.pending_by_account) == "table" then
-                state = state.pending_by_account[account] or {}
-            elseif state.pending_upload_position or index.pending_upload_position
-                or index.pending_by_account then
+            if has_inline_pending(index) then
                 state = BookStore.load(settings, key, index, true)
+            else
+                state = read_json(dir .. "/reading_state.json") or {}
+                if type(state.pending_by_account) == "table" then
+                    state = state.pending_by_account[account] or {}
+                elseif state.pending_upload_position or index.pending_upload_position then
+                    state = BookStore.load(settings, key, index, true)
+                end
             end
         end
         if type(state) == "table" and type(state.pending_upload_position) == "table"
