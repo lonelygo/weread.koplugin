@@ -278,9 +278,10 @@ end
 function Settings:set(key, value, progress_book_id)
     if key == "books" and type(value) == "table" then
         local indexes = {}
+        local original = self.store:readSetting("books", {}) or {}
         for book_id, book in pairs(value) do
             local ok, index_or_err = BookStore.save(self, book_id, book,
-                progress_book_id ~= nil and tostring(progress_book_id) == tostring(book_id))
+                progress_book_id ~= nil and tostring(progress_book_id) == tostring(book_id), original[book_id])
             if not ok then
                 error("Could not save book data: " .. tostring(index_or_err))
             end

@@ -1,3 +1,4 @@
+local BookStore = require("weread.lib.book_store")
 local logger = require("weread.lib.logger")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -14,7 +15,6 @@ local Migrations = require("weread.lib.migrations")
 local OfflineSync = require("weread.lib.offline_sync")
 local PluginUtil = require("weread.lib.plugin_util")
 local ProgressSync = require("weread.lib.progress_sync")
-local ProgressSyncDialog = require("weread.ui.progress_sync_dialog")
 local QRLogin = require("weread.lib.qr_login")
 local ReadReport = require("weread.lib.read_report")
 local Settings = require("weread.lib.settings")
@@ -26,7 +26,7 @@ local _ = PluginUtil.tr
 local WeReadPlugin = WidgetContainer:extend{
     name = "weread",
     is_doc_only = false,
-    version = "1.8.12",
+    version = "1.8.13",
 }
 
 -- Stable entry point used by third-party launchers such as SimpleUI and ZenUI.
@@ -154,13 +154,13 @@ function WeReadPlugin:init()
             return self:detectWeReadBook()
         end,
         get_book = function(book_id)
-            return self.settings:get("books", {})[tostring(book_id)]
+            return BookStore.getReading(self.settings, book_id)
         end,
         get_chapters = function(book)
             return self:ensureChaptersLoaded(book)
         end,
         refresh_catalog = function(book_id)
-            local book = self.settings:get("books", {})[tostring(book_id)]
+            local book = BookStore.getReading(self.settings, book_id)
             if type(book) ~= "table" then
                 return nil, "book_not_found"
             end
@@ -207,11 +207,11 @@ function WeReadPlugin:init()
         end,
         is_online = sync_connected,
         on_choice = function(context)
-            ProgressSyncDialog.show_choice(context)
+            require("weread.ui.progress_sync_dialog").show_choice(context)
         end,
         notify = function(code, data)
             if not self.offline_sync:handlesProgressNotice(code) then
-                ProgressSyncDialog.notify(code, data)
+                require("weread.ui.progress_sync_dialog").notify(code, data)
             end
         end,
     }

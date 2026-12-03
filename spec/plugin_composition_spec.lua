@@ -51,10 +51,14 @@ local books = {
 }
 local writes = 0
 local settings = {
-    get = function() return books end,
+    get = function(_self, key, default)
+        if key == "books" then return books end
+        return default
+    end,
     has_legacy_book_records = function() return false end,
     set = function(_self, key, value)
-        expect(key == "books" and value == books,
+        expect((key == "books" and value == books)
+                or (key == "catalog_migration_version" and value == 1),
             "migration wrote an unexpected settings value")
         writes = writes + 1
     end,
@@ -65,6 +69,6 @@ Migrations.run(settings, {})
 expect(saved_catalogs == 1, "legacy catalog was not persisted")
 expect(books["123"].chapters == nil,
     "legacy in-record chapter list was not removed")
-expect(writes == 2, "migrated settings were not saved and flushed")
+expect(writes == 3, "migrated settings and checkpoint were not saved and flushed")
 
 print(("plugin_composition_spec: %d checks"):format(checks))

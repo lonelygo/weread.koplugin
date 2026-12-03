@@ -1,10 +1,6 @@
 -- Cache settings, directory selection, scanning, and cleanup UI.
-local ButtonDialog = require("ui/widget/buttondialog")
-local ConfirmBox = require("ui/widget/confirmbox")
 local Content = require("weread.lib.content")
 local logger = require("weread.lib.logger")
-local PathChooser = require("ui/widget/pathchooser")
-local Scan = require("weread.lib.scan")
 local UIManager = require("ui/uimanager")
 local WeRead = require("weread.lib.protocol")
 
@@ -52,6 +48,7 @@ function M:validateDownloadDir(path)
 end
 
 function M:showDownloadDirPicker(touchmenu_instance)
+    local PathChooser = require("ui/widget/pathchooser")
     local current = self.settings:get_download_dir()
     local path_chooser = PathChooser:new{
         select_directory = true,
@@ -100,7 +97,7 @@ function M:offerMoveBooksToNewDir(old_dir, new_dir)
         self:offerScanNewDir(new_dir, T(_("Download directory set to:\n%1"), new_dir))
         return
     end
-    UIManager:show(ConfirmBox:new{
+    UIManager:show(require("ui/widget/confirmbox"):new{
         text = T(_("Download directory changed. Move %1 cached book(s) to the new location?"), tostring(#movable)),
         ok_text = _("Move"),
         ok_callback = function()
@@ -322,7 +319,7 @@ function M:showShelfSortOptions(on_sorted)
             },
         })
     end
-    dialog = ButtonDialog:new{
+    dialog = require("ui/widget/buttondialog"):new{
         title = _("Sort by"),
         title_align = "center",
         buttons = buttons,
@@ -371,7 +368,7 @@ function M:showShelfFilterOptions(on_changed)
             },
         })
     end
-    dialog = ButtonDialog:new{
+    dialog = require("ui/widget/buttondialog"):new{
         title = _("Filter by"),
         title_align = "center",
         buttons = buttons,
@@ -509,7 +506,7 @@ function M:showCacheManagement()
     table.insert(items, {
         text = T(_("[Cleanup] Clear all public account cache (%1)"), mp_total_str),
         callback = self:safeCallback(_("Clear all public account cache"), function()
-            UIManager:show(ConfirmBox:new{
+            UIManager:show(require("ui/widget/confirmbox"):new{
                 text = _("Clear all public account cache? Downloaded articles and cached article lists will be deleted."),
                 ok_text = _("Clear"),
                 ok_callback = function()
@@ -523,7 +520,7 @@ function M:showCacheManagement()
         text = T(_("[Cleanup] Clear all cache (%1)"), total_str),
         separator = true,
         callback = self:safeCallback(_("Clear all cache"), function()
-            UIManager:show(ConfirmBox:new{
+            UIManager:show(require("ui/widget/confirmbox"):new{
                 text = _("Clear all cache? Downloaded books and articles, underlines, thoughts, and matching progress will be deleted."),
                 ok_text = _("Clear"),
                 ok_callback = function()
@@ -569,7 +566,7 @@ end
 function M:scanLocalCache(root, allowed, dry_run)
     local lfs = require("libs/libkoreader-lfs")
     local books = self.settings:get("books", {})
-    local added, updated = Scan.scan_root({
+    local added, updated = require("weread.lib.scan").scan_root({
         root = root,
         fs = lfs,
         books = books,
@@ -655,7 +652,7 @@ function M:offerScanNewDir(new_dir, base_message)
             self:showInfo(base_message)
             return
         end
-        UIManager:show(ConfirmBox:new{
+        UIManager:show(require("ui/widget/confirmbox"):new{
             text = T(_("Found %1 new and %2 outdated item(s) in the new directory. Import them?"),
                 tostring(pending_added), tostring(pending_updated)),
             ok_text = _("Import"),
@@ -672,7 +669,7 @@ function M:offerScanNewDir(new_dir, base_message)
 end
 
 function M:confirmClearBookCache(book_id, title, on_cleared)
-    UIManager:show(ConfirmBox:new{
+    UIManager:show(require("ui/widget/confirmbox"):new{
         text = T(_("Clear cache for \"%1\"?\nDownloaded files, underlines, thoughts, and matching progress will be deleted."), title),
         ok_text = _("Clear"),
         ok_callback = function()

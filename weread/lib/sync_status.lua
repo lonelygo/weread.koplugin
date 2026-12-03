@@ -1,4 +1,5 @@
 local SyncStatus = {}
+local BookStore = require("weread.lib.book_store")
 
 -- FileManager and ReaderUI own separate Settings/LibraryDB objects. Key the
 -- cache by their shared account storage identity so a write from either host
@@ -81,28 +82,35 @@ end
 local function read_progress_status(settings, id)
     local pending = 0
     local conflicts = {}
-    local ok, books = pcall(settings.get, settings, "books", {})
+    local progress_ids = {}
+    local ok, books = pcall(BookStore.pendingProgress, settings)
     if not ok or type(books) ~= "table" then return nil end
     for book_id, book in pairs(books) do
         if type(book) == "table"
             and type(book.pending_upload_position) == "table"
             and tostring(book.pending_upload_account or "") == id then
             pending = pending + 1
+            progress_ids[#progress_ids + 1] = tostring(book_id)
             if book.pending_upload_blocked == true then
+                local details = book
+                if not details.title and not details.summary then
+                    details = BookStore.getReading(settings, book_id) or details
+                end
                 conflicts[#conflicts + 1] = {
                     book_id = tostring(book_id),
-                    title = tostring(book.title or book.summary or book_id),
+                    title = tostring(details.title or details.summary or book_id),
                 }
             end
         end
     end
+    table.sort(progress_ids)
     table.sort(conflicts, function(left, right)
         if left.title == right.title then
             return left.book_id < right.book_id
         end
         return left.title < right.title
     end)
-    return pending, conflicts, books
+    return pending, conflicts, progress_ids
 end
 
 local function unavailable(state, signed_in)
@@ -116,6 +124,7 @@ local function unavailable(state, signed_in)
         pending_progress = 0,
         conflict_count = 0,
         conflicts = {},
+        review_time_count = 0,
         unknown_seconds = 0,
         unknown_annotations = 0,
         last_confirmed_at = nil,
@@ -136,14 +145,14 @@ local function read_offline_status(plugin, entry)
     if entry.offline_loaded then return entry.offline end
     local library_db = plugin and plugin.library_db
     entry.offline = library_db and type(library_db.offlineStatus) == "function"
-        and library_db:offlineStatus() or { available = false }
+        and library_db:offlineStatus(false) or { available = false }
     entry.offline_loaded = entry.offline.available == true
     return entry.offline
 end
 
 local function read_cached_progress(settings, id, entry)
     if not entry.progress_loaded then
-        entry.pending_progress, entry.conflicts, entry.books = read_progress_status(settings, id)
+        entry.pending_progress, entry.conflicts, entry.progress_ids = read_progress_status(settings, id)
         entry.progress_loaded = entry.pending_progress ~= nil
     end
     return entry.pending_progress, entry.conflicts
@@ -163,14 +172,6 @@ local function build(plugin, entry, offline_snapshot)
     local progress, conflicts = read_cached_progress(settings, id, entry)
     if progress == nil then return unavailable("unavailable", true) end
     local annotations = offline.annotations or {}
-    local review_records = copy(offline.review_records or {})
-    local books = entry.books or {}
-    for _, record in ipairs(review_records) do
-        local book = books[tostring(record.book_id)] or books[record.book_id]
-        record.title = type(book) == "table"
-            and tostring(book.title or book.summary or record.book_id)
-            or tostring(record.book_id)
-    end
     local snapshot = {
         available = true,
         signed_in = true,
@@ -184,8 +185,8 @@ local function build(plugin, entry, offline_snapshot)
         unknown_seconds = tonumber(offline.unknown_seconds) or 0,
         rejected_seconds = tonumber(offline.rejected_seconds) or 0,
         unknown_annotations = sum(annotations, UNKNOWN_ANNOTATION_STATES),
-        review_records = review_records,
-        review_time_count = #review_records,
+        review_time_count = tonumber(offline.review_time_count)
+            or #(offline.review_records or {}),
         last_confirmed_at = tonumber(offline.last_confirmed_at),
     }
     if snapshot.conflict_count > 0 then
@@ -218,12 +219,11 @@ function SyncStatus.reviewBooks(plugin, status)
     if not status.available or db:accountKey() ~= status.account_key then return {} end
     local _, entry = account_entry(plugin.settings)
     read_cached_progress(plugin.settings, entry.account_id, entry)
-    local books = entry.books or {}
     local items, by_id = {}, {}
     local function add(id)
         id = tostring(id)
         if not by_id[id] then
-            local book = books[id]
+            local book = BookStore.getReading(plugin.settings, id)
             local title = type(book) == "table" and book.title
             local item = { book_id = id, title = type(title) == "string" and title ~= "" and title or id, issues = {} }
             by_id[id] = item
@@ -235,11 +235,8 @@ function SyncStatus.reviewBooks(plugin, status)
         local item = add(group.book_id)
         item.seconds, item.segments, item.annotations = group.seconds, group.segments, group.annotations
     end
-    for id, book in pairs(books) do
-        if type(book) == "table" and type(book.pending_upload_position) == "table"
-            and tostring(book.pending_upload_account or "") == entry.account_id then
-            add(id).progress = true
-        end
+    for _, id in ipairs(entry.progress_ids or {}) do
+        add(id).progress = true
     end
     if (status.unlocated_annotations or 0) > 0 then
         for _, issue in ipairs(db:listUnlocatedAnnotations()) do
@@ -252,6 +249,27 @@ function SyncStatus.reviewBooks(plugin, status)
         return a.title < b.title
     end)
     return items
+end
+
+function SyncStatus.reviewRecords(plugin, status)
+    local db = plugin and plugin.library_db
+    if not db or type(db.listReadTimeReview) ~= "function"
+        or not status or not status.available
+        or db:accountKey() ~= status.account_key then
+        return {}
+    end
+    local records = db:listReadTimeReview()
+    local titles = {}
+    for _, record in ipairs(records) do
+        local id = tostring(record.book_id)
+        if titles[id] == nil then
+            local book = BookStore.getReading(plugin.settings, id)
+            titles[id] = type(book) == "table"
+                and tostring(book.title or book.summary or id) or id
+        end
+        record.title = titles[id]
+    end
+    return records
 end
 
 function SyncStatus.invalidate(settings)
@@ -273,7 +291,7 @@ function SyncStatus.invalidateProgress(settings)
     if entry then
         entry.pending_progress = nil
         entry.conflicts = nil
-        entry.books = nil
+        entry.progress_ids = nil
         entry.progress_loaded = false
     end
     request_refresh()
@@ -295,7 +313,7 @@ function SyncStatus.noteAck(plugin, timestamp)
     if not plugin or not plugin.settings or not plugin.library_db then return false end
     local _, entry = account_entry(plugin.settings)
     local offline = type(plugin.library_db.offlineStatus) == "function"
-        and plugin.library_db:offlineStatus() or { available = false }
+        and plugin.library_db:offlineStatus(false) or { available = false }
     entry.offline = offline
     entry.offline_loaded = offline.available == true
     if not offline.available or offline_work(offline) then

@@ -18,7 +18,6 @@ local time = require("ui/time")
 local T = require("ffi/util").template
 
 local Content = require("weread.lib.content")
-local DownloadDialog = require("weread.ui.download_dialog")
 local Footnotes = require("weread.lib.footnotes")
 local I18n = require("weread.lib.i18n")
 local StandbyGuard = require("weread.lib.standby_guard")
@@ -300,6 +299,7 @@ end
 
 function Downloader:_ensureProgressDialog(dl)
     if dl.progress_dialog then return dl.progress_dialog end
+    local DownloadDialog = require("weread.ui.download_dialog")
     local progress_dialog = DownloadDialog:new{
         title = dl.stage_title or T(_("Downloading: %1"), dl.book.title or ""),
         description = dl.resumable and _("You can cancel at any time. Completed chapters are kept.\nChoose Download full book again to resume.") or nil,

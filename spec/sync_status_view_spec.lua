@@ -15,6 +15,7 @@ package.loaded["weread.lib.sync_status"] = {
     get = function() return status end,
     invalidateOffline = function() end,
     reviewBooks = function() return review_books end,
+    reviewRecords = function() return status.review_records or {} end,
 }
 local opened
 local windows = {}

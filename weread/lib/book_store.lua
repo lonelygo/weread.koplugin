@@ -146,13 +146,13 @@ local function collect_pending(accounts, book)
     end
 end
 
-function BookStore.load(settings, book_id, index)
+function BookStore.load(settings, book_id, index, reading_only)
     local book = {}
     merge(book, index)
     local dir = resolved_dir(settings, book_id, index)
     merge(book, read_json(dir .. "/metadata.json"))
     merge(book, read_json(dir .. "/reading_state.json"))
-    merge(book, read_json(dir .. "/articles.json"))
+    if not reading_only then merge(book, read_json(dir .. "/articles.json")) end
     local accounts = book.pending_by_account
     if type(accounts) ~= "table" then
         accounts = {}
@@ -162,13 +162,14 @@ function BookStore.load(settings, book_id, index)
     for key in pairs(book) do
         if pending_owner_field(key) then book[key] = nil end
     end
-    merge(book, accounts[current_account(settings)])
+    local pending = accounts[current_account(settings)]
+    if type(pending) == "table" then merge(book, pending) end
     book.book_id = book.book_id or book.bookId or tostring(book_id)
     book.cache_dir = dir
     return book
 end
 
-function BookStore.save(settings, book_id, book, update_pending)
+function BookStore.save(settings, book_id, book, update_pending, original_index, reading_only)
     book = type(book) == "table" and book or {}
     local dir = resolved_dir(settings, book_id, book)
     os.execute("mkdir -p " .. string.format("%q", dir))
@@ -177,6 +178,15 @@ function BookStore.save(settings, book_id, book, update_pending)
     local accounts = previous.pending_by_account
     if type(accounts) ~= "table" then
         accounts = {}
+        -- The loaded book only exposes the current login. On the first split,
+        -- keep decisions belonging to the other owners in the raw settings.
+        if type(original_index) == "table" then
+            if type(original_index.pending_by_account) == "table" then
+                merge(accounts, original_index.pending_by_account)
+            else
+                collect_pending(accounts, original_index)
+            end
+        end
         -- In v1.8.0 the position was in reading_state and its account in metadata.
         if previous.pending_upload_position or previous.pending_remote_position then
             local legacy = read_json(dir .. "/metadata.json") or {}
@@ -223,6 +233,7 @@ function BookStore.save(settings, book_id, book, update_pending)
     end
     ok, err = write_json(dir .. "/metadata.json", metadata)
     if not ok then return false, err end
+    if reading_only then return true, { cache_dir = dir } end
     if has_values(articles) then
         ok, err = write_json(dir .. "/articles.json", articles)
         if not ok then return false, err end
@@ -230,6 +241,88 @@ function BookStore.save(settings, book_id, book, update_pending)
         os.remove(dir .. "/articles.json")
     end
     return true, { cache_dir = dir }
+end
+
+local function book_indexes(settings)
+    local split = settings.store and settings.store.readSetting ~= nil
+    local indexes
+    if split then indexes = settings.store:readSetting("books", {})
+    else indexes = settings:get("books", {}) end
+    return type(indexes) == "table" and indexes or {}, split
+end
+
+local function book_key(indexes, book_id)
+    local key = tostring(book_id)
+    if indexes[key] ~= nil then return key end
+    local numeric = tonumber(book_id)
+    if numeric and tostring(numeric) == key and indexes[numeric] ~= nil then return numeric end
+    return key
+end
+
+-- The reader and the replay worker know which book they need. Going through
+-- Settings:get("books") here would decode every downloaded book and article.
+-- Legacy inline article lists still need the full split on their first save.
+local function articles_are_split(index)
+    return type(index) ~= "table" or (not index.mp_articles and not index.mp_articles_time)
+end
+
+function BookStore.getReading(settings, book_id)
+    local indexes, split = book_indexes(settings)
+    local key = book_key(indexes, book_id)
+    local index = indexes[key]
+    if type(index) ~= "table" then return nil end
+    if not split then return index end
+    return BookStore.load(settings, key, index, articles_are_split(index))
+end
+
+function BookStore.putReading(settings, book_id, book, update_pending)
+    local indexes, split = book_indexes(settings)
+    local key = book_key(indexes, book_id)
+    if not split then
+        indexes[key] = book
+        return settings:set("books", indexes, update_pending and book_id or nil)
+    end
+    local original = indexes[key]
+    local ok, index = BookStore.save(settings, key, book, update_pending,
+        original, articles_are_split(original))
+    if not ok then error("Could not save book data: " .. tostring(index)) end
+    indexes[key] = index
+    settings.store:saveSetting("books", indexes)
+end
+
+-- Current-format pending positions live in a small account-scoped reading
+-- state file. v1.8.0 stored the owner separately in metadata; use the normal
+-- merge for those entries and for books still in the old settings table.
+function BookStore.pendingProgress(settings, book_id)
+    local results = {}
+    local account = current_account(settings)
+    if account == "" then return results end
+    local indexes, split = book_indexes(settings)
+    local function add(key, index)
+        if type(index) ~= "table" then return end
+        local state = index
+        if split then
+            local dir = resolved_dir(settings, key, index)
+            state = read_json(dir .. "/reading_state.json") or {}
+            if type(state.pending_by_account) == "table" then
+                state = state.pending_by_account[account] or {}
+            elseif state.pending_upload_position or index.pending_upload_position
+                or index.pending_by_account then
+                state = BookStore.load(settings, key, index, true)
+            end
+        end
+        if type(state) == "table" and type(state.pending_upload_position) == "table"
+            and tostring(state.pending_upload_account or "") == account then
+            results[key] = state
+        end
+    end
+    if book_id ~= nil then
+        local key = book_key(indexes, book_id)
+        add(key, indexes[key])
+    else
+        for key, index in pairs(indexes) do add(key, index) end
+    end
+    return results
 end
 
 function BookStore.is_minimal_index(books)

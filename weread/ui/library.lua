@@ -1,6 +1,5 @@
 -- Bookshelf, book, chapter, public-account, and search UI flows.
 local BookReviews = require("weread.lib.book_reviews")
-local BookReviewsView = require("weread.ui.book_reviews_view")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Content = require("weread.lib.content")
 local ReadingPlan = require("weread.lib.reading_plan")
@@ -1125,7 +1124,7 @@ function M:showBookReviews(book)
                 UIManager:close(old_view)
             end
             local view
-            view = BookReviewsView.show({
+            view = require("weread.ui.book_reviews_view").show({
                 book_title = book.title or _("Untitled"),
                 mode = mode,
                 result = result,

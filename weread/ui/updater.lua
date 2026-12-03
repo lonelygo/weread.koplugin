@@ -1,10 +1,6 @@
 -- Presentation and background-task orchestration for the plugin updater.
 -- Network, verification, extraction, and rollback logic live in lib/updater.
-local ConfirmBox = require("ui/widget/confirmbox")
-local DownloadDialog = require("weread.ui.download_dialog")
-local InfoMessage = require("ui/widget/infomessage")
 local logger = require("weread.lib.logger")
-local TextViewer = require("ui/widget/textviewer")
 local UIManager = require("ui/uimanager")
 
 local PluginUtil = require("weread.lib.plugin_util")
@@ -17,6 +13,10 @@ UpdaterUI.__index = UpdaterUI
 -- File manager and reader plugin instances share the same notification UI.
 local active_viewer
 local update_in_progress = false
+
+local function info_message(options)
+    return require("ui/widget/infomessage"):new(options)
+end
 
 local function remove_file(path)
     if path then pcall(os.remove, path) end
@@ -91,7 +91,7 @@ function UpdaterUI:_run_subprocess(message, task, callback, trap_widget)
     end
     local message_widget
     if message then
-        message_widget = InfoMessage:new{ text = message, timeout = 120 }
+        message_widget = info_message{ text = message, timeout = 120 }
         UIManager:show(message_widget)
         trap_widget = message_widget
     end
@@ -123,7 +123,7 @@ function UpdaterUI:_show_release(release)
     if active_viewer or update_in_progress then return end
     if self.updater.compare_versions(
         release.version, self.updater.current_version) ~= 1 then
-        UIManager:show(InfoMessage:new{
+        UIManager:show(info_message{
             text = T(_("WeRead Plugin is up to date (v%1)."),
                 self.updater.current_version),
             timeout = 3,
@@ -146,6 +146,7 @@ function UpdaterUI:_show_release(release)
         active_viewer = nil
         return true
     end
+    local TextViewer = require("ui/widget/textviewer")
     viewer = TextViewer:new{
         title = T(_("New version available\nWeRead v%1 → v%2"),
             self.updater.current_version, release.version),
@@ -226,7 +227,7 @@ end
 function UpdaterUI:check(manual)
     if self._checking or active_viewer or update_in_progress then return false end
     if manual and not self.is_connected() then
-        UIManager:show(InfoMessage:new{
+        UIManager:show(info_message{
             text = _("No network connection. Please connect Wi-Fi and try again."),
         })
         return false
@@ -240,7 +241,7 @@ function UpdaterUI:check(manual)
         if not result or not result.release then
             logger.warn("update check failed:", result and result.error or "cancelled")
             if manual and not (result and result.cancelled) then
-                UIManager:show(InfoMessage:new{
+                UIManager:show(info_message{
                     text = T(_("Update check failed:\n%1"),
                         result and result.error or _("Unknown error")),
                 })
@@ -293,7 +294,7 @@ function UpdaterUI:install(release)
     local progress_path = self.settings.data_dir .. "/update-progress"
     remove_file(progress_path)
     remove_file(progress_path .. ".tmp")
-    local dialog = DownloadDialog:new{
+    local dialog = require("weread.ui.download_dialog"):new{
         title = T(_("Preparing WeRead Plugin v%1…"), release.version),
         progress_max = 100,
         refresh_time_seconds = 1,
@@ -335,7 +336,7 @@ function UpdaterUI:install(release)
             logger.err("update installation failed:",
                 result and result.error or "cancelled")
             if not (result and result.cancelled) then
-                UIManager:show(InfoMessage:new{
+                UIManager:show(info_message{
                     text = T(_("Update installation failed:\n%1"),
                         result and result.error or _("Unknown error")),
                 })
@@ -344,7 +345,7 @@ function UpdaterUI:install(release)
         end
         self.updater:clear_available_update()
         self.refresh_ui()
-        UIManager:show(ConfirmBox:new{
+        UIManager:show(require("ui/widget/confirmbox"):new{
             text = T(
                 _("WeRead Plugin v%1 was installed.\n\nRestart KOReader to apply the update?"),
                 release.version),

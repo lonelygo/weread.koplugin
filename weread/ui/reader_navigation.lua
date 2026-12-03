@@ -1,5 +1,4 @@
 -- End-of-book navigation dialog integration.
-local EndOfBookDialog = require("weread.ui.end_of_book_dialog")
 local PluginUtil = require("weread.lib.plugin_util")
 local WeRead = require("weread.lib.protocol")
 
@@ -66,7 +65,7 @@ function M:showEndOfBookDialog(book_id)
     -- prepared, but the user's show/hide choice is still authoritative here.
     local cache = self.settings:get("cache", {})
     local annotations_visible = cache.show_annotations ~= false
-    EndOfBookDialog.show({
+    require("weread.ui.end_of_book_dialog").show({
         show_chapter_nav = true,
         show_next_chapter = true,
         enable_chapter_list = chapters ~= nil,

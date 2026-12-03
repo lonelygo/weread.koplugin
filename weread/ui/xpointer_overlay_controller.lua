@@ -1,10 +1,7 @@
 -- EPUB-safe external annotations for arbitrary local reflowable books.
 local UIManager = require("ui/uimanager")
 
-local External = require("weread.lib.external_annotations")
-local Overlay = require("weread.ui.xpointer_overlay")
 local PluginUtil = require("weread.lib.plugin_util")
-local ThoughtPopupConfig = require("weread.ui.thought_popup.popup_config")
 
 local _ = PluginUtil.tr
 local T = PluginUtil.T
@@ -51,7 +48,7 @@ function M:_setupXPointerOverlayPrototype()
         return false
     end
     local cache = self.settings:get("cache", {})
-    local overlay = Overlay:new{
+    local overlay = require("weread.ui.xpointer_overlay"):new{
         records = current_records(self),
         enabled = cache.show_annotations ~= false,
     }
@@ -130,6 +127,7 @@ function M:_onXPointerOverlayTap(ges)
             },
         }
     end
+    local ThoughtPopupConfig = require("weread.ui.thought_popup.popup_config")
     require("weread.ui.thought_popup").show(ThoughtPopupConfig.build(self, items))
     return true
 end
@@ -159,6 +157,7 @@ function M:bindExternalAnnotationsBook(touchmenu_instance)
                 self:runOnlineTask(_("Search"), function()
                     local result = self.client:gateway("/store/search", { keyword = keyword, count = 20 })
                     local items = {}
+                    local External = require("weread.lib.external_annotations")
                     for _index, book in ipairs(External.normalize_search(result)) do
                         items[#items + 1] = {
                             text = book.title ~= "" and book.title or book.book_id,

@@ -60,6 +60,11 @@ local host = {
 host.toggleAnnotationVisibility = Controller.toggleAnnotationVisibility
 
 -- Hiding is always immediate, even when the current document has no matches.
+-- A popup can only be visible after its module has been loaded; startup must
+-- not load the popup merely so this cleanup path can call closeVisible().
+expect(package.loaded["weread.ui.thought_popup"] == nil,
+    "annotation controller eagerly loaded the thought popup")
+require("weread.ui.thought_popup")
 host:toggleAnnotationVisibility()
 expect(cache.show_annotations == false, "unmatched document could not disable the global setting")
 expect(ensure_count == 0, "hiding annotations unexpectedly opened the matching guide")

@@ -8,6 +8,13 @@ local account = { user_vid = user }
 local settings = { data_dir = "/tmp", get = function() return account end }
 local db = LibraryDB:new(settings)
 local path = db:databasePath()
+local opened = 0
+local function open_counter()
+    opened = opened + 1
+    return { close = function() end }
+end
+assert(not LibraryDB.cacheShelf({ open = open_counter }, nil))
+assert(opened == 0, "an invalid shelf response opened a SQLite connection")
 local books = { { bookId = "1", title = "One" } }
 local archives = { { archiveId = 5, name = "History", bookIds = { "1" } } }
 assert(db:cacheShelf(books), "legacy shelf cache failed")

@@ -1,7 +1,6 @@
 -- Reading-report settings, target selection, and statistics UI.
 local logger = require("weread.lib.logger")
 local ReadStats = require("weread.lib.read_stats")
-local ReadStatsView = require("weread.ui.read_stats_view")
 local UIManager = require("ui/uimanager")
 
 local PluginUtil = require("weread.lib.plugin_util")
@@ -265,7 +264,7 @@ function M:loadReadStats(mode, base_time, old_view)
             UIManager:close(old_view)
         end
         local view
-        view = ReadStatsView.show(data, {
+        view = require("weread.ui.read_stats_view").show(data, {
             on_prev = function()
                 self:loadReadStats(mode, data.prev_base_time, view)
             end,

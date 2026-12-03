@@ -1,3 +1,4 @@
+local BookStore = require("weread.lib.book_store")
 local PositionMapper = require("weread.lib.position_mapper")
 local RemoteProgress = require("weread.lib.remote_progress")
 
@@ -258,8 +259,7 @@ function ProgressSync:_pending_identity(book_id, book)
 end
 
 function ProgressSync:_pending_matches(book_id, identity)
-    local books = self.settings:get("books", {})
-    local book = type(books) == "table" and books[tostring(book_id)] or nil
+    local book = BookStore.getReading(self.settings, book_id)
     return type(book) == "table"
         and tostring(book.pending_upload_account or "") == self:_account_id()
         and self:_pending_identity(book_id, book) == tostring(identity or "")
@@ -301,8 +301,7 @@ function ProgressSync:on_live_position_ack(book_id, sent_position, account_key)
         or tostring(account_key or "") ~= expected_account then
         return false
     end
-    local books = self.settings:get("books", {})
-    local book = type(books) == "table" and books[book_id] or nil
+    local book = BookStore.getReading(self.settings, book_id)
     if type(book) ~= "table" then return false end
     if sent_position._confirmed_remote_proxy == true then
         local confirmed_local, confirmed_remote = self:_confirmed_positions(book)
@@ -350,8 +349,7 @@ function ProgressSync:_save_pending(position, reason)
     local account_id = self:_account_id()
     if book_id == "" or account_id == "" then return nil end
     local identity = position_identity(account_id, book_id, position)
-    local books = self.settings:get("books", {})
-    local previous = type(books) == "table" and books[book_id] or nil
+    local previous = BookStore.getReading(self.settings, book_id)
     local previous_identity = self:_pending_identity(book_id, previous)
     if previous_identity
         and tostring(previous.pending_upload_account or "") == account_id
@@ -382,8 +380,7 @@ function ProgressSync:_save_pending(position, reason)
 end
 
 function ProgressSync:_snapshot_dedupe(book_id, position)
-    local books = self.settings:get("books", {})
-    local book = type(books) == "table" and books[book_id] or nil
+    local book = BookStore.getReading(self.settings, book_id)
     if type(book) ~= "table" then return "changed" end
     local owned_pending = type(book.pending_upload_position) == "table"
         and tostring(book.pending_upload_account or "") == self:_account_id()
@@ -422,8 +419,7 @@ end
 function ProgressSync:_persist(book_id, patch)
     book_id = tostring(book_id or "")
     if book_id == "" or type(patch) ~= "table" then return false end
-    local books = self.settings:get("books", {})
-    local book = books[book_id] or { book_id = book_id }
+    local book = BookStore.getReading(self.settings, book_id) or { book_id = book_id }
     for key, value in pairs(patch) do
         if value == false then
             book[key] = nil
@@ -431,8 +427,7 @@ function ProgressSync:_persist(book_id, patch)
             book[key] = copy(value)
         end
     end
-    books[book_id] = book
-    self.settings:set("books", books, book_id)
+    BookStore.putReading(self.settings, book_id, book, true)
     self.settings:flush()
     for key in pairs(patch) do
         if tostring(key):match("^pending_upload_") then
@@ -834,9 +829,7 @@ end
 
 function ProgressSync:_resolve(local_position, remote, context, options)
     options = options or {}
-    local books = self.settings:get("books", {})
-    local progress_state = type(books) == "table" and books[context.book_id]
-        or context.book
+    local progress_state = BookStore.getReading(self.settings, context.book_id) or context.book
     self.local_position = copy(local_position)
     self.remote_position = copy(remote)
     local comparison = PositionMapper.compare(
@@ -1091,8 +1084,7 @@ end
 
 function ProgressSync:_apply_saved_remote(context)
     if type(context) ~= "table" then return false end
-    local books = self.settings:get("books", {})
-    local state = type(books) == "table" and books[context.book_id] or nil
+    local state = BookStore.getReading(self.settings, context.book_id)
     local remote = type(state) == "table" and state.pending_remote_position or nil
     if type(remote) ~= "table"
         or tostring(state.pending_remote_account or "") ~= self:_account_id() then
@@ -1305,7 +1297,7 @@ function ProgressSync:_pending_candidates(options)
     local candidates = {}
     local summary = { pending = 0, conflicts = 0, actionable = 0 }
     if account_id == "" then return candidates, summary end
-    for book_id, book in pairs(self.settings:get("books", {})) do
+    for book_id, book in pairs(BookStore.pendingProgress(self.settings, options.book_id)) do
         local position = type(book) == "table" and book.pending_upload_position or nil
         if type(position) == "table"
             and tostring(book.pending_upload_account or "") == account_id
@@ -1357,11 +1349,7 @@ end
 function ProgressSync:has_pending_for_book(book_id)
     book_id = tostring(book_id or "")
     if book_id == "" then return false end
-    local books = self.settings:get("books", {})
-    local book = type(books) == "table" and books[book_id] or nil
-    return type(book) == "table"
-        and type(book.pending_upload_position) == "table"
-        and tostring(book.pending_upload_account or "") == self:_account_id()
+    return next(BookStore.pendingProgress(self.settings, book_id)) ~= nil
 end
 
 function ProgressSync:can_write_progress()
@@ -1652,9 +1640,7 @@ function ProgressSync:reconcile_pending(done, options)
         )
     end
     local book = self.get_book(selected.book_id)
-    local stored_books = self.settings:get("books", {})
-    local progress_state = type(stored_books) == "table"
-        and stored_books[selected.book_id] or nil
+    local progress_state = BookStore.getReading(self.settings, selected.book_id)
     local chapters = type(book) == "table" and self.get_chapters(book) or nil
     if type(chapters) ~= "table" or #chapters == 0 then
         self:_persist(selected.book_id, {
@@ -1813,8 +1799,7 @@ function ProgressSync:position_for_report(book_id)
     end
     self.local_position = position
     if not self.dirty then
-        local books = self.settings:get("books", {})
-        local book = type(books) == "table" and books[tostring(book_id)] or nil
+        local book = BookStore.getReading(self.settings, book_id)
         local confirmed_local, confirmed_remote = self:_confirmed_positions(book)
         if confirmed_local and confirmed_remote
             and positions_match(position, confirmed_local)

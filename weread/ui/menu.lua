@@ -6,7 +6,6 @@ local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local logger = require("weread.lib.logger")
 local UIManager = require("ui/uimanager")
-local ThoughtPopup = require("weread.ui.thought_popup")
 local WeRead = require("weread.lib.protocol")
 
 local PluginUtil = require("weread.lib.plugin_util")
@@ -1230,7 +1229,8 @@ function M:showThoughtPopupPositionPicker(touchmenu_instance)
                     logger.info("thought popup position changed:",
                         "position=", tostring(thought_popup.position))
                     -- Close any open popup; the next open uses the new position.
-                    ThoughtPopup.closeVisible()
+                    local popup = package.loaded["weread.ui.thought_popup"]
+                    if popup then popup.closeVisible() end
                     if touchmenu_instance then
                         touchmenu_instance:updateItems()
                     end

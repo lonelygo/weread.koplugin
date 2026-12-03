@@ -390,8 +390,75 @@ assert(column_names.book_id and column_names.elapsed_seconds
     and not column_names.position_payload and not column_names.updated_at,
     "private online tail persisted unused position metadata")
 
+-- One successful live receipt can also acknowledge the exact local position.
+-- Clear that matching progress before publishing the aggregate sync ACK so
+-- Home becomes "synced" immediately, without waiting for a second report.
+local ack_account = { user_vid = unique .. "-tail-live-progress-ack" }
+local ack_position = { book_id = "ack-book", chapter_uid = 12,
+    chapter_idx = 2, chapter_offset = 345, percent = 34 }
+local ack_values = {
+    account = ack_account,
+    books = { ["ack-book"] = {
+        book_id = "ack-book", title = "ACK book",
+        pending_upload_account = ack_account.user_vid,
+        pending_upload_position = ack_position,
+        pending_upload_id = "matching-live-position",
+    } },
+    read_report = { enabled = true, mode = "auto", interval_seconds = 30 },
+    sync = {},
+}
+local ack_settings = {
+    data_dir = "/tmp",
+    get = function(_self, key, default)
+        local value = ack_values[key]
+        return value == nil and default or value
+    end,
+    set = function(_self, key, value) ack_values[key] = value end,
+    flush = function() end,
+    is_cookie_configured = function() return true end,
+}
+local ack_db = LibraryDB:new(ack_settings)
+local ack_path = ack_db:databasePath()
+local ProgressSync = require("weread.lib.progress_sync")
+local progress = ProgressSync:new{
+    settings = ack_settings, library_db = ack_db, client = {}, scheduler = scheduler,
+    get_document = function() return nil end,
+    detect_book = function() return "ack-book" end,
+    get_book = function() return ack_values.books["ack-book"] end,
+    get_chapters = function() return {} end,
+    get_file_context = function() return nil, nil, true end,
+    run_online = function(_kind, fn) fn(); return true end,
+    upload_position = function() return true, { accepted = true } end,
+    goto_fraction = function() return true end,
+    open_chapter = function() return true end,
+    now = function() return 12345 end,
+}
+local ack_report = ReadReport:new{
+    settings = ack_settings, client = {}, library_db = ack_db, scheduler = scheduler,
+    get_document = function() return document end,
+    detect_book = function() return "ack-book" end,
+    on_live_position_ack = function(book_id, position, account_key)
+        return progress:on_live_position_ack(book_id, position, account_key)
+    end,
+    now = function() return 12345 end,
+}
+local _, ack_id = ack_db:stageOnlineReadTime(
+    "ack-book", 30, ack_position, 30, true)
+local ack_row = assert(ack_db:claimReadTime("reader", ack_id))
+local SyncStatus = require("weread.lib.sync_status")
+SyncStatus.invalidateAccount(ack_settings)
+assert(SyncStatus.get({ settings = ack_settings, library_db = ack_db }).pending_progress == 1,
+    "matching progress fixture was not pending before the live receipt")
+assert(ack_report:_apply_queued_outcome(ack_row, { accepted = true }))
+local immediate_status = SyncStatus.get({ settings = ack_settings, library_db = ack_db })
+assert(ack_values.books["ack-book"].pending_upload_position == nil
+    and immediate_status.state == "synced"
+    and immediate_status.pending_progress == 0
+    and immediate_status.last_confirmed_at == 12345,
+    "one live receipt did not clear matching progress and immediately publish synced state")
+
 for _, path in ipairs({ path_a, path_offline_handoff, path_b, path_c, path_boundary_old,
-        path_boundary_new, path_boundary_missed, path_migration }) do
+        path_boundary_new, path_boundary_missed, path_migration, ack_path }) do
     os.remove(path)
     os.remove(path .. "-wal")
     os.remove(path .. "-shm")

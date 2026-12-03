@@ -1,11 +1,7 @@
 -- Annotation visibility and thought-link interaction UI.
 local Annotations = require("weread.lib.annotations")
-local Content = require("weread.lib.content")
 local Event = require("ui/event")
 local logger = require("weread.lib.logger")
-local ThoughtDB = require("weread.lib.thought_db")
-local ThoughtPopup = require("weread.ui.thought_popup")
-local ThoughtPopupConfig = require("weread.ui.thought_popup.popup_config")
 local time = require("ui/time")
 local UIManager = require("ui/uimanager")
 
@@ -101,7 +97,8 @@ function M:toggleAnnotationVisibility()
     self.settings:set("cache", cache)
     self.settings:flush()
     if not cache.show_annotations then
-        ThoughtPopup.closeVisible()
+        local popup = package.loaded["weread.ui.thought_popup"]
+        if popup then popup.closeVisible() end
         self._thought_popup_open = nil
     end
     self:applyAnnotationVisibility()
@@ -239,7 +236,8 @@ function M:_teardownThoughtInterception()
     -- Document boundary: drop the pooled popup entirely. closeVisible() would
     -- keep the pooled widget and its page/piece/layout caches (~10+ MB of
     -- bitmaps) alive for the whole KOReader session; cleanup() frees them.
-    ThoughtPopup.cleanup()
+    local popup = package.loaded["weread.ui.thought_popup"]
+    if popup then popup.cleanup() end
     if self._thought_refresh_request then
         local progress_dialog = self._thought_refresh_request.progress_dialog
         self._thought_refresh_request = nil
@@ -248,7 +246,7 @@ function M:_teardownThoughtInterception()
         end
     end
     if self._thought_db then
-        ThoughtDB.close(self._thought_db)
+        require("weread.lib.thought_db").close(self._thought_db)
         self._thought_db = nil
         self._thought_db_dir = nil
         self._thought_db_book_id = nil
@@ -323,7 +321,8 @@ function M:_showThoughtPopup(pages, link, session_gen, tap_started)
 
     local popup_started = time.now()
     local ok, popup = pcall(function()
-        return ThoughtPopup.show(ThoughtPopupConfig.build(self, pages, {
+        return require("weread.ui.thought_popup").show(
+            require("weread.ui.thought_popup.popup_config").build(self, pages, {
             close_callback = function()
                 self._thought_popup_open = nil
                 self._current_thought_popup = nil
@@ -333,7 +332,7 @@ function M:_showThoughtPopup(pages, link, session_gen, tap_started)
                     UIManager:setDirty(self.dialog, "ui")
                 end
             end,
-        }))
+            }))
     end)
     thought_perf("popup_show", popup_started, "ok=", tostring(ok),
         "pages=", tostring(#pages))
@@ -439,16 +438,17 @@ function M:_ensureThoughtDB(book_id)
         return nil
     end
 
-    local book_dir = Content.book_resolved_dir(self.settings, book_id, book)
+    local book_dir = require("weread.lib.content").book_resolved_dir(
+        self.settings, book_id, book)
     if self._thought_db_dir == book_dir and self._thought_db then
         return self._thought_db
     end
 
     local db_open_started = time.now()
     if self._thought_db then
-        ThoughtDB.close(self._thought_db)
+        require("weread.lib.thought_db").close(self._thought_db)
     end
-    self._thought_db = ThoughtDB.open(book_dir)
+    self._thought_db = require("weread.lib.thought_db").open(book_dir)
     self._thought_db_dir = self._thought_db and book_dir or nil
     self._thought_db_book_id = self._thought_db and book_id or nil
     thought_perf("sqlite_open", db_open_started,
@@ -469,7 +469,8 @@ function M:_buildThoughtPagesFromHref(href)
     local db = self:_ensureThoughtDB(info.book_id)
     if db then
         local query_started = time.now()
-        local items = ThoughtDB.getReviewItems(db, info.chapter_uid, info.range)
+        local items = require("weread.lib.thought_db").getReviewItems(
+            db, info.chapter_uid, info.range)
         thought_perf("sqlite_range_query", query_started,
             "items=", tostring(type(items) == "table" and #items or 0))
         if type(items) == "table" and #items > 0 then
@@ -488,7 +489,7 @@ function M:_queueThoughtPopup(pages, link, tap_started)
     -- Guard against a stale flag: if we believe a popup is open but it is not
     -- actually on screen, reset instead of swallowing every tap forever.
     if self._thought_popup_open then
-        if ThoughtPopup.isShowing() then
+        if require("weread.ui.thought_popup").isShowing() then
             return true
         end
         self._thought_popup_open = nil

@@ -345,7 +345,9 @@ local function reviewText(record, index, total)
 end
 
 function M:showReadTimeReview(records, index)
-    records = records or SyncStatus.get(self).review_records or {}
+    if records == nil then
+        records = SyncStatus.reviewRecords(self, SyncStatus.get(self))
+    end
     index = math.max(1, math.min(tonumber(index) or 1, #records))
     if #records == 0 then
         self:showInfo(_("No reading-time records need review."))
@@ -355,7 +357,8 @@ function M:showReadTimeReview(records, index)
     local record = records[index]
     local dialog
     local function refresh()
-        local latest = SyncStatus.get(self).review_records or {}
+        local latest_status = SyncStatus.get(self)
+        local latest = SyncStatus.reviewRecords(self, latest_status)
         self:showReadTimeReview(latest, math.min(index, #latest))
     end
     local function confirmAction(kind)
@@ -438,7 +441,7 @@ function M:showPendingSyncReview()
     local held = status.review_time_count or 0
     if held > 0 and (status.pending_seconds or 0) == 0 and (status.pending_annotations or 0) == 0
         and (status.pending_progress or 0) == 0 and (status.unknown_annotations or 0) == 0 then
-        self:showReadTimeReview(status.review_records, 1)
+        self:showReadTimeReview(nil, 1)
         return
     end
     local lines = {}

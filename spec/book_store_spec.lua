@@ -133,10 +133,82 @@ expect(not BookStore.load(settings, "book/42", index).pending_upload_position,
 account = "bob"
 expect(BookStore.load(settings, "book/42", index).pending_upload_position.percent == 8,
     "acknowledging another account changed this account's position")
-os.remove(index.cache_dir .. "/reading_state.json")
 
-os.remove(index.cache_dir .. "/metadata.json")
-os.remove(index.cache_dir)
+-- The production path uses the small settings index, including numeric keys
+-- from older installations. Only the selected book can be read or written.
+local other_ok, other = BookStore.save(settings, 84, { title = "Other", progress = 10,
+    mp_articles = { { title = "Other article" } } })
+expect(other_ok, "could not create second book")
+local indexes = { ["book/42"] = index, [84] = other }
+settings.store = {
+    readSetting = function(_, key) expect(key == "books"); return indexes end,
+    saveSetting = function(_, key, value) expect(key == "books"); indexes = value end,
+}
+local opened = {}
+local open_file = io.open
+rawset(io, "open", function(path, mode)
+    opened[path] = (opened[path] or 0) + 1
+    return open_file(path, mode)
+end)
+local saved = BookStore.getReading(settings, "84")
+expect(saved.title == "Other" and not saved.mp_articles, "article bodies decoded on reading lookup")
+saved.progress = 25
+BookStore.putReading(settings, "84", saved)
+expect(indexes["84"] == nil and indexes[84] and indexes["book/42"] == index,
+    "targeted save replaced unrelated records or duplicated a numeric key")
+expect(not next(BookStore.pendingProgress(settings, 84)), "nonpending book reported a conflict")
+expect(not opened[index.cache_dir .. "/metadata.json"] and not opened[index.cache_dir .. "/reading_state.json"]
+    and not opened[other.cache_dir .. "/articles.json"] and not opened[other.cache_dir .. "/articles.json.tmp"],
+    "reading a single book opened other titles or its article archive")
+opened = {}
+local queue = BookStore.pendingProgress(settings)
+expect(queue["book/42"].pending_upload_position.percent == 8 and not queue[84], "account queue lost its position")
+expect(not opened[index.cache_dir .. "/metadata.json"] and not opened[other.cache_dir .. "/metadata.json"]
+    and not opened[other.cache_dir .. "/articles.json"], "current pending scan opened heavy book data")
+rawset(io, "open", open_file)
+expect(BookStore.load(settings, "84", indexes[84]).mp_articles[1].title == "Other article",
+    "updating reading state erased the active book's articles")
+
+-- Upgrade an unsplit Alice record while Bob is reading. Both the migration
+-- writer and a first targeted write must keep Alice's private pending state.
+local inline = { title = "Legacy", pending_upload_account = "alice", pending_upload_id = "old",
+    pending_upload_position = { percent = 42 }, pending_remote_account = "alice",
+    pending_remote_position = { percent = 47 }, mp_articles = { { title = "Inline article" } } }
+for _, id in ipairs({ "migrate", "first-write" }) do
+    indexes[id] = deepcopy(inline)
+    local for_bob = BookStore.getReading(settings, id)
+    expect(not for_bob.pending_upload_position and not for_bob.pending_remote_position,
+        "legacy state leaked into the current account")
+    if id == "migrate" then
+        ok, indexes[id] = BookStore.save(settings, id, for_bob, false, indexes[id])
+        expect(ok, "legacy split failed")
+    else
+        for_bob.progress = 7
+        BookStore.putReading(settings, id, for_bob)
+    end
+    account = "alice"
+    local for_alice = BookStore.load(settings, id, indexes[id])
+    expect(for_alice.pending_upload_id == "old" and for_alice.pending_upload_position.percent == 42
+        and for_alice.pending_remote_position.percent == 47 and for_alice.mp_articles[1].title == "Inline article",
+        "splitting with another login erased an owner's pending position or inline articles")
+    account = "bob"
+end
+-- The v1.8.0 split stored owner and position in different files.
+write("metadata.json", { pending_upload_account = "alice" })
+write("reading_state.json", { pending_upload_position = { percent = 29 } })
+expect(not next(BookStore.pendingProgress(settings, "book/42")), "older split exposed another owner's work")
+account = "alice"
+expect(BookStore.pendingProgress(settings, "book/42")["book/42"].pending_upload_position.percent == 29,
+    "older split did not resolve the original owner")
+write("reading_state.json", { pending_by_account = { alice = false } })
+expect(not next(BookStore.pendingProgress(settings, "book/42")), "invalid pending record appeared in the queue")
+
+for _, item in pairs(indexes) do
+    for _, file in ipairs({ "metadata.json", "reading_state.json", "articles.json" }) do
+        os.remove(item.cache_dir .. "/" .. file)
+    end
+    os.remove(item.cache_dir)
+end
 os.remove(root)
 
 print(("book_store_spec: %d checks"):format(checks))

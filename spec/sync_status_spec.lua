@@ -228,6 +228,28 @@ assert(rejected.rejected_seconds == 14 and rejected.pending_seconds == 0
 assert(review_db:readTimeReceipts().count == 0,
     "rejected reading time was counted as confirmed")
 local shown = rejected.review_records[1]
+local review_materializations = 0
+local original_list_review = review_db.listReadTimeReview
+review_db.listReadTimeReview = function(self)
+    review_materializations = review_materializations + 1
+    return original_list_review(self)
+end
+local review_plugin = { settings = review_settings, library_db = review_db }
+SyncStatus.invalidate(review_settings)
+local compact_review = SyncStatus.get(review_plugin)
+assert(compact_review.review_time_count == 1 and review_materializations == 0,
+    "homepage status materialized every held reading-time record")
+local on_demand_review = SyncStatus.reviewRecords(review_plugin, compact_review)
+assert(#on_demand_review == 1 and on_demand_review[1].book_id == "short-book"
+    and on_demand_review[1].database_path == review_path
+    and review_materializations == 1,
+    "review records were not materialized exactly when the detail view requested them")
+local wrong_review_status = {}
+for key, value in pairs(compact_review) do wrong_review_status[key] = value end
+wrong_review_status.account_key = "another-account"
+assert(#SyncStatus.reviewRecords(review_plugin, wrong_review_status) == 0
+    and review_materializations == 1,
+    "a stale account status materialized another account's review records")
 assert(not db:retryReadTimeReview(shown) and not db:dismissReadTimeReview(shown), "stale login can edit another account")
 assert(review_db:retryReadTimeReview(shown))
 local retried = assert(review_db:claimReadTime("review", exact_id))
@@ -257,7 +279,52 @@ assert(LibraryDB:new(review_settings):readTimeReceipts().seconds == 60)
 writer:exec("ROLLBACK")
 writer:close()
 
-for _, path in ipairs({ alice_path, bob_path, stale_path, current_path, review_path }) do
+local order_settings = fixed_settings(unique .. "-review-order")
+local order_db = LibraryDB:new(order_settings)
+local order_path = order_db:databasePath()
+local _, first_order_id = order_db:enqueueReadTime("first", 11, {})
+local _, second_order_id = order_db:enqueueReadTime("second", 12, {})
+assert(order_db:quarantineReadTime(assert(order_db:claimReadTime("order", first_order_id)), "first"))
+assert(order_db:quarantineReadTime(assert(order_db:claimReadTime("order", second_order_id)), "second"))
+local order_plugin = { settings = order_settings, library_db = order_db }
+local ordered = SyncStatus.reviewRecords(order_plugin, SyncStatus.get(order_plugin))
+assert(#ordered == 2 and ordered[1].id == first_order_id and ordered[2].id == second_order_id
+    and ordered[1].database_path == order_path and ordered[2].database_path == order_path,
+    "lazy review detail changed queue order or discarded database ownership")
+
+-- The mounted homepage status must cache only its compact summary. Real book
+-- records can contain chapter/article payloads large enough to dominate a
+-- 512 MiB Kindle, and the status cache must not keep an obsolete books table
+-- alive after its owner replaces that table.
+local heavy_values = {
+    account = { user_vid = unique .. "-heavy" },
+    books = {},
+}
+heavy_values.books.heavy = { title = "Heavy", mp_articles = { string.rep("x", 512 * 1024) } }
+local weak_heavy = setmetatable({ heavy_values.books.heavy }, { __mode = "v" })
+local heavy_settings = {
+    data_dir = "/heavy",
+    cache_dir = "/tmp/heavy",
+    get = function(_self, key, default)
+        local value = heavy_values[key]
+        return value == nil and default or value
+    end,
+}
+local heavy_plugin = {
+    settings = heavy_settings,
+    library_db = {
+        accountKey = function() return "heavy" end,
+        offlineStatus = function() return { available = true, annotations = {} } end,
+    },
+}
+assert(SyncStatus.get(heavy_plugin).state == "idle")
+heavy_values.books = {}
+collectgarbage("collect")
+collectgarbage("collect")
+assert(weak_heavy[1] == nil, "homepage status cache retained an obsolete heavyweight book record")
+SyncStatus.invalidateAccount(heavy_settings)
+
+for _, path in ipairs({ alice_path, bob_path, stale_path, current_path, review_path, order_path }) do
     os.remove(path)
     os.remove(path .. "-wal")
     os.remove(path .. "-shm")

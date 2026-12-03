@@ -66,6 +66,7 @@ package.preload["libs/libkoreader-lfs"] = function()
 end
 
 local saved_books = {}
+local previous_books = {}
 local minimal_index_checked = false
 local account_invalidations = 0
 package.preload["weread.lib.sync_status"] = function()
@@ -84,8 +85,9 @@ package.preload["weread.lib.book_store"] = function()
                 loaded = true,
             }
         end,
-        save = function(_settings, book_id, book)
+        save = function(_settings, book_id, book, _update_pending, original_index)
             saved_books[book_id] = book
+            previous_books[book_id] = original_index
             return true, { cache_dir = "/saved/" .. book_id }
         end,
         is_minimal_index = function(books)
@@ -146,11 +148,14 @@ expect(flush_count == 2,
 local books = settings:get("books")
 expect(books["42"].loaded and books["42"].book_id == "42",
     "book indexes were not hydrated through BookStore")
+local legacy = { pending_upload_account = "another-reader", pending_upload_position = { percent = 42 } }
+values.books["7"] = legacy
 settings:set("books", {
     ["7"] = { title = "Seven" },
 })
 expect(saved_books["7"].title == "Seven",
     "book was not persisted through BookStore")
+expect(previous_books["7"] == legacy, "splitting lost the raw record containing other accounts' progress")
 expect(values.books["7"].cache_dir == "/saved/7",
     "settings did not store the minimal book index")
 values.large_runtime_data = { "temporary" }

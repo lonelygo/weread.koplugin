@@ -968,18 +968,18 @@ function LibraryDB:deferPendingReadTimeForBook(book_id, retry_delay)
     return true, affected
 end
 
-function LibraryDB:offlineStatus()
+function LibraryDB:offlineStatus(include_review)
     local db = self:open()
     if not db then return { available = false, annotations = {} } end
     local result = {
         available = true, pending_seconds = 0, unknown_seconds = 0,
-        rejected_seconds = 0, review_records = {},
+        rejected_seconds = 0, review_records = {}, review_time_count = 0,
         annotations = {}, last_confirmed_at = nil,
     }
     local time_stmt, annotation_stmt, meta_stmt
     local ok, err = pcall(function()
         time_stmt = db:prepare([[
-            SELECT state, COALESCE(SUM(elapsed_seconds), 0)
+            SELECT state, COALESCE(SUM(elapsed_seconds), 0), COUNT(*)
               FROM read_time_outbox GROUP BY state
         ]])
         local row = time_stmt:reset():step()
@@ -991,6 +991,9 @@ function LibraryDB:offlineStatus()
                 result.unknown_seconds = result.unknown_seconds + seconds
             elseif state == "rejected" then
                 result.rejected_seconds = result.rejected_seconds + seconds
+            end
+            if state == "unknown" or state == "rejected" then
+                result.review_time_count = result.review_time_count + (tonumber(row[3]) or 0)
             end
             row = time_stmt:step()
         end
@@ -1023,8 +1026,7 @@ function LibraryDB:offlineStatus()
         logger.warn("library_db offline status read failed:", err)
         return { available = false, annotations = {} }
     end
-    result.review_records = {}
-    if (result.unknown_seconds or 0) + (result.rejected_seconds or 0) > 0 then
+    if include_review ~= false and result.review_time_count > 0 then
         result.review_records = self:listReadTimeReview()
     end
     return result
@@ -1907,8 +1909,9 @@ function LibraryDB:localAnnotationRepairIds(book_id, document_path)
 end
 
 function LibraryDB:cacheShelf(books, archives)
+    if type(books) ~= "table" then return false end
     local db = self:open()
-    if not db or type(books) ~= "table" then return false end
+    if not db then return false end
     local transaction_open = false
     local stmt
     local ok, err = pcall(function()
