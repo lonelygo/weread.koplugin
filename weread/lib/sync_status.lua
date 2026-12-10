@@ -251,6 +251,20 @@ function SyncStatus.reviewBooks(plugin, status)
     return items
 end
 
+function SyncStatus.reviewRecord(plugin, status, record)
+    local db = plugin and plugin.library_db
+    if not db or type(record) ~= "table"
+        or not status or not status.available
+        or db:accountKey() ~= status.account_key then
+        return nil
+    end
+    local id = tostring(record.book_id)
+    local book = BookStore.getReading(plugin.settings, id)
+    record.title = type(book) == "table"
+        and tostring(book.title or book.summary or id) or id
+    return record
+end
+
 function SyncStatus.reviewRecords(plugin, status)
     local db = plugin and plugin.library_db
     if not db or type(db.listReadTimeReview) ~= "function"
@@ -263,11 +277,11 @@ function SyncStatus.reviewRecords(plugin, status)
     for _, record in ipairs(records) do
         local id = tostring(record.book_id)
         if titles[id] == nil then
-            local book = BookStore.getReading(plugin.settings, id)
-            titles[id] = type(book) == "table"
-                and tostring(book.title or book.summary or id) or id
+            SyncStatus.reviewRecord(plugin, status, record)
+            titles[id] = record.title
+        else
+            record.title = titles[id]
         end
-        record.title = titles[id]
     end
     return records
 end

@@ -717,6 +717,10 @@ function ReadReport:_capture_active_time(position, options)
         and type(self.library_db.stageOnlineReadTime) == "function"
     if elapsed <= 0 and not options.force_offline
         and not can_flush_tail then return 0 end
+    -- active_now() is monotonic, while the durable queue needs a wall-clock
+    -- origin. Preserve the beginning of this measured interval so replay ACKs
+    -- can still be reconciled to the day on which reading actually occurred.
+    local captured_at = math.floor(self.now()) - elapsed
     local positively_online = self.is_online() == true
     local durable_boundary = options.force_offline == true
         or options.handoff_due == true
@@ -744,18 +748,22 @@ function ReadReport:_capture_active_time(position, options)
         if connected and type(self.library_db.stageOnlineReadTime) == "function" then
             queued, first_id = self.library_db:stageOnlineReadTime(
                 self.current_book_id, elapsed, position, self:_interval(),
-                options.flush_online == true, options.handoff_due == true)
+                options.flush_online == true, options.handoff_due == true,
+                captured_at)
         elseif not connected
             and type(self.library_db.enqueueOfflineReadTime) == "function" then
             modern_offline = true
             queued, first_id = self.library_db:enqueueOfflineReadTime(
-                self.current_book_id, elapsed, position)
+                self.current_book_id, elapsed, position, captured_at)
         else
             local enqueue_options
             if connected then
                 enqueue_options = {
                     max_chunk_seconds = math.min(60, self:_interval()),
+                    captured_at = captured_at,
                 }
+            else
+                enqueue_options = { captured_at = captured_at }
             end
             queued, first_id = self.library_db:enqueueReadTime(
                 self.current_book_id, elapsed, position, enqueue_options)

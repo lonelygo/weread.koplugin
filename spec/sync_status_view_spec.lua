@@ -11,11 +11,19 @@ package.loaded["weread.lib.plugin_util"] = {
 }
 local status
 local review_books = {}
+local review_list_calls = 0
 package.loaded["weread.lib.sync_status"] = {
     get = function() return status end,
     invalidateOffline = function() end,
     reviewBooks = function() return review_books end,
-    reviewRecords = function() return status.review_records or {} end,
+    reviewRecords = function()
+        review_list_calls = review_list_calls + 1
+        return status.review_records or {}
+    end,
+    reviewRecord = function(_plugin, _status, record)
+        record.title = record.title or ("Book " .. tostring(record.book_id))
+        return record
+    end,
 }
 local opened
 local windows = {}
@@ -33,6 +41,7 @@ package.loaded["ui/uimanager"] = {
         table.remove(windows, found)
         opened = windows[#windows]
     end,
+    setDirty = function() end,
 }
 package.loaded.device = { screen = { getHeight = function() return 800 end } }
 package.loaded["ui/font"] = { getFace = function() return {} end }
@@ -40,6 +49,16 @@ package.loaded["ui/widget/buttondialog"] = {
     new = function(_, options)
         options.getAddedWidgetAvailableWidth = function() return 450 end
         options.addWidget = function(dialog, body) dialog.body = body end
+        options.getButtonById = function(dialog, id)
+            for _, row in ipairs(dialog.buttons) do
+                for _, button in ipairs(row) do
+                    if button.id == id then
+                        button.enableDisable = function(self, enabled) self.enabled = enabled end
+                        return button
+                    end
+                end
+            end
+        end
         return options
     end,
 }
@@ -47,6 +66,17 @@ package.loaded["ui/widget/confirmbox"] = package.loaded["ui/widget/buttondialog"
 package.loaded["ui/widget/textboxwidget"] = {
     new = function(_, options)
         options.getSize = function() return { h = 120 } end
+        options.free = function() end
+        return options
+    end,
+}
+package.loaded["ui/widget/scrolltextwidget"] = {
+    new = function(_, options)
+        options.text_widget = {
+            setText = function(_, text) options.text = text end,
+        }
+        options.resetScroll = function() end
+        options.updateScrollBar = function() end
         return options
     end,
 }
@@ -59,7 +89,15 @@ local retry_ids, handled_ids = {}, {}
 local account_key = "account-a"
 view.library_db = {
     accountKey = function() return account_key end,
-    readingTimeReceiptDays = function()
+    readingTimeReceiptDays = function(_, since, basis, through)
+        assert(through - since == 6 * 86400, "comparison must read only the displayed seven dates")
+        if basis == "captured" then
+            return {
+                { day = "2026-11-27", online_seconds = 0, replay_seconds = 30 },
+                { day = "2026-12-01", online_seconds = 60, replay_seconds = 30 },
+            }
+        end
+        assert(basis == "received")
         return {
             { day = "2026-11-28", online_seconds = 30, replay_seconds = 0 },
             { day = "2026-12-01", online_seconds = 60, replay_seconds = 30 },
@@ -137,6 +175,9 @@ assert(not opened and uploads == 1)
 
 view:showReadingTimeReconciliation(fixed_now)
 assert(not busy and opened.title == "阅读时长入账核对")
+assert(opened.body.text:find("2026-11-27　Kindle 记录 30 秒", 1, true)
+    and opened.body.text:find("2026-11-28　Kindle 记录 — · 云端全设备 0 秒\n本机回执 30 秒", 1, true),
+    "Friday reading appeared under the Saturday upload date")
 assert(opened.body.text:find("2026-11-28", 1, true)
     and opened.body.text:find("本机回执 30 秒", 1, true)
     and opened.body.text:find("云端全设备 0 秒", 1, true),
@@ -149,6 +190,12 @@ assert(opened.body.text:find("2026-12-02", 1, true)
     and opened.body.text:find("云端无可用日明细", 1, true)
     and opened.body.text:find("按天统计所有设备的时长", 1, true),
     "sparse cloud data was shown as a proven zero or exact attribution")
+assert(opened.buttons[1][3].enabled == false)
+opened.buttons[1][2].callback()
+assert(#windows == 1 and opened.body.text:find("2026-11-25", 1, true)
+    and not opened.body.text:find("2026-12-02", 1, true) and opened.buttons[1][3].enabled)
+opened.buttons[1][3].callback()
+assert(#windows == 1 and opened.body.text:find("2026-12-02", 1, true))
 opened.buttons[1][1].callback()
 
 local deferred
@@ -248,6 +295,12 @@ opened.buttons[1][2].callback()
 assert(opened.title == "阅读时长记录核对"
     and opened.body.text:find("书籍：山谷来信", 1, true)
     and opened.body.text:find("30 秒", 1, true))
+local review_dialog = opened
+opened.buttons[1][2].callback()
+assert(opened == review_dialog and opened.body.text:find("书籍：海边的夜晚", 1, true),
+    "review navigation rebuilt the dialog instead of reusing its rendered body")
+opened.buttons[1][1].callback()
+assert(opened == review_dialog and opened.body.text:find("书籍：山谷来信", 1, true))
 assert(opened.buttons[2][2].text == "标记已处理"
     and opened.buttons[2][3].text == "仍然重试")
 opened.buttons[2][3].callback()
@@ -258,11 +311,58 @@ assert(retry_ids[1] == 1 and uploads == 2,
 view:showOfflineSyncStatus()
 opened.buttons[1][1].callback()
 opened.buttons[1][2].callback()
+review_dialog = opened
 opened.buttons[2][2].callback()
 assert(opened.text:find("不会上传", 1, true))
 opened.ok_callback()
 assert(handled_ids[1] == 1 and status.review_records[1].id == 2,
     "mark handled removed the wrong review record")
+assert(opened == review_dialog and opened.body.text:find("书籍：海边的夜晚", 1, true),
+    "mark handled rebuilt the review dialog or left its deleted record visible")
+
+local page_calls, removed = 0, {}
+view.library_db.readTimeReviewPage = function(_self, cursor, direction)
+    page_calls = page_calls + 1
+    local id
+    if direction == "first" then id = 1
+    elseif direction == "next" then id = cursor + 1
+    elseif direction == "previous" then id = cursor - 1
+    else id = cursor end
+    while removed[id] do id = direction == "previous" and id - 1 or id + 1 end
+    if id < 1 or id > 1001 then return nil end
+    local position = id
+    for removed_id in pairs(removed) do
+        if removed_id <= id then position = position - 1 end
+    end
+    return { database_path = "mock", id = id, book_id = tostring(id),
+        elapsed_seconds = 30, created_at = os.time(), state = "unknown", reason = "timeout" },
+        position, 1001 - (removed[2] and 1 or 0)
+end
+view.library_db.dismissReadTimeReview = function(_self, record)
+    removed[record.id] = true
+    return true
+end
+status.account_key, status.available = account_key, true
+local list_calls_before_page = review_list_calls
+view:showReadTimeReview()
+local paged_dialog = opened
+assert(page_calls == 1 and review_list_calls == list_calls_before_page
+    and opened.body.text:find("第 1 条，共 1001 条", 1, true),
+    "opening a large review queue materialized the full record list")
+opened.buttons[1][2].callback()
+assert(opened == paged_dialog and page_calls == 2
+    and opened.body.text:find("第 2 条，共 1001 条", 1, true))
+opened.buttons[2][2].callback()
+opened.ok_callback()
+assert(opened == paged_dialog and page_calls == 3
+    and opened.body.text:find("第 2 条，共 1000 条", 1, true)
+    and opened.body.text:find("书籍：Book 3", 1, true),
+    "deleting the current page skipped its successor or rebuilt the dialog")
+account_key = "account-b"
+opened.buttons[1][1].callback()
+assert(opened ~= paged_dialog and shown_message:find("记录状态已经变化", 1, true),
+    "an account switch left the previous account's review dialog active")
+account_key = "account-a"
 view:showManualSyncResult("uploaded_with_review", status)
 assert(shown_message:find("新记录已收到成功回包", 1, true)
     and shown_message:find("待核对记录：3 条", 1, true),

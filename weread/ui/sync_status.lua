@@ -251,22 +251,25 @@ local function cloudDays(client, months)
     return values, month_state
 end
 
-local function reconciliationText(days, local_rows, cloud_values, month_state, api_available)
-    local local_by_day = receiptMap(local_rows)
+local function reconciliationText(days, recorded, received, cloud_values, month_state, api_available)
+    local recorded_by_day, received_by_day = receiptMap(recorded), receiptMap(received)
     local lines = {
-        _("Local receipts are grouped by upload day and are available only after this version was installed."),
+        _("Kindle recorded time and upload receipts are shown by their own dates (Beijing time). Both include confirmed seconds only."),
+        _("Older records use the queue date. Seconds with no known recording date appear only under receipts."),
         _("WeRead reports one daily total for all your devices. Compare it before and after an upload to see the change."),
         "",
     }
     for _i, item in ipairs(days) do
-        local local_row = local_by_day[item.day]
+        local captured = recorded_by_day[item.day]
+        local captured_text = captured and duration(captured.online_seconds + captured.replay_seconds) or "—"
+        local local_row = received_by_day[item.day]
         local local_text
         if local_row then
             local total = local_row.online_seconds + local_row.replay_seconds
             local_text = T(_("local receipt %1 (online %2, replay %3)"),
                 duration(total), duration(local_row.online_seconds), duration(local_row.replay_seconds))
         else
-            local_text = _("local receipt unavailable")
+            local_text = received and _("no local receipt this day") or _("local receipts unavailable")
         end
         local cloud_text
         if not api_available then
@@ -278,53 +281,72 @@ local function reconciliationText(days, local_rows, cloud_values, month_state, a
         else
             cloud_text = _("cloud daily detail unavailable")
         end
-        lines[#lines + 1] = T(_("%1  %2 · %3"), item.day, local_text, cloud_text)
+        lines[#lines + 1] = T(_("%1  Kindle recorded %2 · %3"), item.day, captured_text, cloud_text)
+        lines[#lines + 1] = local_text
     end
     return table.concat(lines, "\n")
 end
 
-function M:showReadingTimeReconciliation(now)
+function M:showReadingTimeReconciliation(now, latest)
     local account_key = self.library_db and self.library_db:accountKey()
     if not account_key then
         self:showInfo(_("Reading-time comparison is unavailable while signed out."))
         return false
     end
     now = tonumber(now) or os.time()
+    latest = latest or now
     local days, months = recentDays(now)
-    local local_rows = self.library_db:readingTimeReceiptDays(now - 7 * DAY_SECONDS)
+    local since = now - 6 * DAY_SECONDS
+    local recorded = self.library_db:readingTimeReceiptDays(since, "captured", now)
+    local received = self.library_db:readingTimeReceiptDays(since, "received", now)
     local api_available = self.settings:is_api_configured()
-    self:showBusy(_("Loading cloud reading time..."))
-    local started = self:runOnlineTask(_("Compare cloud reading time"), function()
-        if self.library_db:accountKey() ~= account_key then
-            self:closeBusy()
-            return
-        end
-        local cloud_values, month_state = {}, {}
-        if api_available then
-            cloud_values, month_state = cloudDays(self.client, months)
-        end
-        self:closeBusy()
+    local function show(cloud_values, month_state)
         if self.library_db:accountKey() ~= account_key then return end
         local UIManager = require("ui/uimanager")
         local dialog
+        local function changeWeek(offset)
+            UIManager:close(dialog)
+            if self.library_db:accountKey() == account_key then
+                self:showReadingTimeReconciliation(now + offset * 7 * DAY_SECONDS, latest)
+            end
+        end
         dialog = require("ui/widget/buttondialog"):new{
             title = _("Reading-time comparison"),
             use_info_style = false,
             width_factor = 0.88,
             buttons = {{
                 { id = "close", text = _("Close"), callback = function() UIManager:close(dialog) end },
+                { id = "previous_week", text = _("Previous 7 days"), callback = function() changeWeek(-1) end },
+                { id = "next_week", text = _("Next 7 days"), enabled = now < latest,
+                    callback = function() if now < latest then changeWeek(1) end end },
             }},
         }
         addStatusText(dialog, reconciliationText(
-            days, local_rows, cloud_values, month_state, api_available))
+            days, recorded, received, cloud_values, month_state, api_available))
         UIManager:show(dialog)
+    end
+    if not api_available then
+        show({}, {})
+        return true
+    end
+    self:showBusy(_("Loading cloud reading time..."))
+    local started = self:runOnlineTask(_("Compare cloud reading time"), function()
+        if self.library_db:accountKey() ~= account_key then
+            self:closeBusy()
+            return
+        end
+        local values, state = cloudDays(self.client, months)
+        self:closeBusy()
+        show(values, state)
     end, nil, {
         is_connected = function() return true end,
         silent_offline = true,
     })
     if not started then
         self:closeBusy()
-        self:showInfo(_("Cloud reading statistics are temporarily unavailable."))
+        local unavailable = {}
+        for _, month in ipairs(months) do unavailable[month.month] = "failed" end
+        show({}, unavailable)
     end
     return started
 end
@@ -344,22 +366,79 @@ local function reviewText(record, index, total)
     }, "\n")
 end
 
+local function addReviewText(dialog, text)
+    local width = dialog:getAddedWidgetAvailableWidth()
+    local face = require("ui/font"):getFace("cfont", 20)
+    local measurement = require("ui/widget/textboxwidget"):new{
+        text = text, width = width, face = face, auto_para_direction = true,
+    }
+    local height = math.min(measurement:getSize().h,
+        math.floor(require("device").screen:getHeight() * 0.38))
+    measurement:free()
+    local body = require("ui/widget/scrolltextwidget"):new{
+        text = text, width = width, face = face, auto_para_direction = true,
+        height = height, dialog = dialog,
+    }
+    body.not_focusable = true
+    dialog:addWidget(body)
+    return body
+end
+
 function M:showReadTimeReview(records, index)
-    if records == nil then
-        records = SyncStatus.reviewRecords(self, SyncStatus.get(self))
+    local database_mode = records == nil and self.library_db
+        and type(self.library_db.readTimeReviewPage) == "function"
+    local review_status = database_mode and SyncStatus.get(self) or nil
+    local account_key = database_mode and review_status.account_key or nil
+    local record, total
+    local function loadPage(cursor_id, direction)
+        if self.library_db:accountKey() ~= account_key then return false end
+        local selected, position, count = self.library_db:readTimeReviewPage(
+            cursor_id, direction)
+        selected = SyncStatus.reviewRecord(self, review_status, selected)
+        if not selected then return false end
+        record, index, total = selected, position, count
+        return true
     end
-    index = math.max(1, math.min(tonumber(index) or 1, #records))
-    if #records == 0 then
+    if database_mode then
+        if not review_status.available or not loadPage(nil, "first") then
+            self:showInfo(_("No reading-time records need review."))
+            return
+        end
+    else
+        if records == nil then
+            records = SyncStatus.reviewRecords(self, SyncStatus.get(self))
+        end
+        index = math.max(1, math.min(tonumber(index) or 1, #records))
+        record, total = records[index], #records
+    end
+    if not record then
         self:showInfo(_("No reading-time records need review."))
         return
     end
     local UIManager = require("ui/uimanager")
-    local record = records[index]
     local dialog
-    local function refresh()
-        local latest_status = SyncStatus.get(self)
-        local latest = SyncStatus.reviewRecords(self, latest_status)
-        self:showReadTimeReview(latest, math.min(index, #latest))
+    local body
+    local render
+    local function accountChanged()
+        if not database_mode or self.library_db:accountKey() == account_key then
+            return false
+        end
+        UIManager:close(dialog)
+        self:showInfo(_("The record changed before it could be updated. Reopen sync status."))
+        return true
+    end
+    local function move(direction)
+        if accountChanged() then return end
+        if database_mode then
+            if not loadPage(record.id, direction) then return end
+        elseif direction == "previous" then
+            index = index - 1
+            record = records[index]
+        else
+            index = index + 1
+            record = records[index]
+        end
+        render()
     end
     local function confirmAction(kind)
         local retry = kind == "retry"
@@ -382,12 +461,33 @@ function M:showReadTimeReview(records, index)
                     self:showInfo(_("The record changed before it could be updated. Reopen sync status."))
                     return
                 end
-                UIManager:close(dialog)
                 SyncStatus.invalidateOffline(self.settings)
                 if retry then
+                    UIManager:close(dialog)
                     self:syncOfflineNow()
+                elseif database_mode then
+                    local removed_id = record.id
+                    if loadPage(removed_id, "next")
+                        or loadPage(removed_id, "previous") then
+                        render()
+                    else
+                        UIManager:close(dialog)
+                        self:showInfo(_("No reading-time records need review."))
+                    end
                 else
-                    refresh()
+                    for row_index, row in ipairs(records) do
+                        if row == record then
+                            table.remove(records, row_index)
+                            index = math.min(index, #records)
+                            break
+                        end
+                    end
+                    if #records == 0 then
+                        UIManager:close(dialog)
+                        self:showInfo(_("No reading-time records need review."))
+                    else
+                        render()
+                    end
                 end
             end),
         }
@@ -400,9 +500,9 @@ function M:showReadTimeReview(records, index)
         buttons = {
             {
                 { id = "previous", text = _("Previous"), enabled = index > 1,
-                    callback = function() UIManager:close(dialog); self:showReadTimeReview(records, index - 1) end },
-                { id = "next", text = _("Next"), enabled = index < #records,
-                    callback = function() UIManager:close(dialog); self:showReadTimeReview(records, index + 1) end },
+                    callback = function() move("previous") end },
+                { id = "next", text = _("Next"), enabled = index < total,
+                    callback = function() move("next") end },
             },
             {
                 { id = "close", text = _("Close"), callback = function() UIManager:close(dialog) end },
@@ -411,7 +511,20 @@ function M:showReadTimeReview(records, index)
             },
         },
     }
-    addStatusText(dialog, reviewText(record, index, #records))
+    body = addReviewText(dialog, reviewText(record, index, total))
+    render = function()
+        if not database_mode then
+            record, total = records[index], #records
+        end
+        body.text = reviewText(record, index, total)
+        body.text_widget:setText(body.text)
+        body:resetScroll()
+        body:updateScrollBar()
+        dialog:getButtonById("previous"):enableDisable(index > 1)
+        dialog:getButtonById("next"):enableDisable(index < total)
+        UIManager:setDirty(dialog, "ui")
+    end
+    render()
     UIManager:show(dialog)
 end
 

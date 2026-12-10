@@ -12,7 +12,8 @@ end
 
 local LibraryDB = {}
 LibraryDB.__index = LibraryDB
-local SCHEMA_VERSION = 4
+local SCHEMA_VERSION = 5
+local CST_OFFSET_SECONDS = 8 * 60 * 60
 -- Shared by every LibraryDB object in this KOReader process. Rows carrying a
 -- different token came from a crashed/restarted process and can be recovered
 -- immediately without waiting for the same book to be reopened.
@@ -67,6 +68,103 @@ local function changed_rows(db)
     local row = stmt:reset():step()
     close_statement(stmt)
     return row and tonumber(row[1]) or 0
+end
+
+local function capture_day(timestamp)
+    return math.floor((math.floor(timestamp) + CST_OFFSET_SECONDS) / 86400)
+end
+
+local function finite_number(value, default)
+    local number = tonumber(value)
+    if not number or number ~= number or math.abs(number) == math.huge then
+        return default
+    end
+    return number
+end
+
+local function capture_parts(timestamp, elapsed_seconds)
+    local parts = {}
+    local cursor = math.floor(finite_number(timestamp, os.time()))
+    local remaining = math.max(0, math.floor(finite_number(elapsed_seconds, 0)))
+    while remaining > 0 do
+        local boundary = (capture_day(cursor) + 1) * 86400 - CST_OFFSET_SECONDS
+        local seconds = math.min(remaining, math.max(1, boundary - cursor))
+        parts[#parts + 1] = { captured_at = cursor, seconds = seconds }
+        cursor = cursor + seconds
+        remaining = remaining - seconds
+    end
+    return parts
+end
+
+local function append_capture_segment(segments, captured_at, seconds)
+    seconds = math.max(0, math.floor(finite_number(seconds, 0)))
+    if seconds <= 0 then return end
+    captured_at = math.floor(finite_number(captured_at, 0))
+    if captured_at <= 0 then captured_at = 0 end
+    local previous = segments[#segments]
+    local same_day = previous and ((previous.captured_at <= 0 and captured_at <= 0)
+        or (previous.captured_at > 0 and captured_at > 0
+            and capture_day(previous.captured_at) == capture_day(captured_at)))
+    if same_day then
+        previous.seconds = previous.seconds + seconds
+    else
+        segments[#segments + 1] = { captured_at = captured_at, seconds = seconds }
+    end
+end
+
+local function new_capture_segments(captured_at, seconds)
+    local segments = {}
+    if finite_number(captured_at, 0) > 0 then
+        for _, part in ipairs(capture_parts(captured_at, seconds)) do
+            append_capture_segment(segments, part.captured_at, part.seconds)
+        end
+    else
+        append_capture_segment(segments, 0, seconds)
+    end
+    return segments
+end
+
+local function stored_capture_segments(payload, seconds, legacy_captured_at)
+    local has_payload = type(payload) == "string" and payload ~= ""
+    local decoded = has_payload and decode(payload) or nil
+    local segments, total = {}, 0
+    if type(decoded) == "table" then
+        for _, segment in ipairs(decoded) do
+            local part = type(segment) == "table"
+                and math.max(0, math.floor(finite_number(segment.seconds, 0))) or 0
+            if part > 0 then
+                append_capture_segment(segments, segment.captured_at, part)
+                total = total + part
+            end
+        end
+    end
+    seconds = math.max(0, math.floor(finite_number(seconds, 0)))
+    if total ~= seconds then
+        segments = {}
+        append_capture_segment(segments, has_payload and 0 or legacy_captured_at, seconds)
+    end
+    return segments
+end
+
+local function take_capture_segments(segments, seconds)
+    local taken, remaining = {}, {}
+    local needed = math.max(0, math.floor(finite_number(seconds, 0)))
+    for _, segment in ipairs(segments) do
+        local available = math.max(0, math.floor(finite_number(segment.seconds, 0)))
+        if needed > 0 then
+            local used = math.min(needed, available)
+            append_capture_segment(taken, segment.captured_at, used)
+            if available > used then
+                local remainder_at = finite_number(segment.captured_at, 0)
+                if remainder_at > 0 then remainder_at = remainder_at + used end
+                append_capture_segment(remaining, remainder_at, available - used)
+            end
+            needed = needed - used
+        else
+            append_capture_segment(remaining, segment.captured_at, available)
+        end
+    end
+    return taken, remaining
 end
 
 local function safe_queue_reason(value)
@@ -191,12 +289,14 @@ function LibraryDB:open()
                 last_error      TEXT,
                 claim_token     TEXT NOT NULL DEFAULT '',
                 claimed_at      INTEGER NOT NULL DEFAULT 0
+                , capture_segments TEXT NOT NULL DEFAULT ''
             )
         ]])
         db:exec([[
             CREATE TABLE IF NOT EXISTS read_time_online_tail (
                 book_id         TEXT PRIMARY KEY,
-                elapsed_seconds INTEGER NOT NULL DEFAULT 0
+                elapsed_seconds INTEGER NOT NULL DEFAULT 0,
+                capture_segments TEXT NOT NULL DEFAULT ''
             ) WITHOUT ROWID
         ]])
         db:exec([[
@@ -259,6 +359,10 @@ function LibraryDB:open()
         addMissingColumns(db, "read_time_outbox", {
             claim_token = "TEXT NOT NULL DEFAULT ''", claimed_at = "INTEGER NOT NULL DEFAULT 0",
             retry_after = "INTEGER NOT NULL DEFAULT 0",
+            capture_segments = "TEXT NOT NULL DEFAULT ''",
+        })
+        addMissingColumns(db, "read_time_online_tail", {
+            capture_segments = "TEXT NOT NULL DEFAULT ''",
         })
         addMissingColumns(db, "local_annotation_outbox", {
             claim_token = "TEXT NOT NULL DEFAULT ''", claimed_at = "INTEGER NOT NULL DEFAULT 0",
@@ -347,6 +451,7 @@ end
 local function write_carried_read_time(self, book_id, elapsed, position, options)
     options = options or {}
     local interval = math.max(1, math.floor(tonumber(options.interval) or 30))
+    local captured_at = tonumber(options.captured_at)
     local position_payload, encode_err = encode(position or {})
     if not position_payload then
         logger.warn("library_db carried read time encode failed:", encode_err)
@@ -357,14 +462,21 @@ local function write_carried_read_time(self, book_id, elapsed, position, options
     local stmt
     local transaction_open = false
     local first_id
+    local queued_at = os.time()
     local ok, err = pcall(function()
         db:exec("BEGIN IMMEDIATE")
         transaction_open = true
         stmt = db:prepare([[
-            SELECT elapsed_seconds FROM read_time_online_tail WHERE book_id=?
+            SELECT elapsed_seconds, capture_segments
+              FROM read_time_online_tail WHERE book_id=?
         ]])
         local row = stmt:reset():bind(book_id):step()
-        local total = elapsed + (row and tonumber(row[1]) or 0)
+        local carried = row and math.max(0, tonumber(row[1]) or 0) or 0
+        local segments = stored_capture_segments(row and row[2], carried, 0)
+        for _, segment in ipairs(new_capture_segments(captured_at, elapsed)) do
+            append_capture_segment(segments, segment.captured_at, segment.seconds)
+        end
+        local total = carried + elapsed
         close_statement(stmt)
         stmt = nil
         stmt = db:prepare("DELETE FROM read_time_online_tail WHERE book_id=?")
@@ -391,34 +503,23 @@ local function write_carried_read_time(self, book_id, elapsed, position, options
         local deliver = options.offline == true and total
             or options.flush == true and math.floor(total / interval) * interval or 0
         local remainder = total - deliver
-        if remainder > 0 then
-            stmt = db:prepare([[
-                INSERT INTO read_time_online_tail
-                    (book_id, elapsed_seconds)
-                VALUES (?, ?)
-                ON CONFLICT(book_id) DO UPDATE SET
-                    elapsed_seconds=excluded.elapsed_seconds
-            ]])
-            stmt:reset():bind(book_id, remainder):step()
-            close_statement(stmt)
-            stmt = nil
-        end
         if deliver > 0 then
             stmt = db:prepare([[
                 INSERT INTO read_time_outbox
                     (book_id, elapsed_seconds, position_payload, created_at,
-                     state, claim_token)
-                VALUES (?, ?, ?, ?, ?, ?)
+                     state, claim_token, capture_segments)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             ]])
-            local created_at = os.time()
+            local chunk = options.offline == true and 30 or math.min(60, interval)
             while deliver > 0 do
-                local chunk = options.offline == true and 30
-                    or math.min(60, interval)
                 local seconds = math.min(chunk, deliver)
+                local row_segments
+                row_segments, segments = take_capture_segments(segments, seconds)
+                local segment_payload = assert(encode(row_segments))
                 local state = (options.offline == true
                     or options.handoff_due == true) and "pending" or "live_pending"
-                stmt:reset():bind(book_id, seconds, position_payload, created_at,
-                    state, state == "live_pending" and PROCESS_ID or ""):step()
+                stmt:reset():bind(book_id, seconds, position_payload, queued_at, state,
+                    state == "live_pending" and PROCESS_ID or "", segment_payload):step()
                 if not first_id then
                     local id_stmt = db:prepare("SELECT last_insert_rowid()")
                     local id_row = id_stmt:reset():step()
@@ -427,6 +528,22 @@ local function write_carried_read_time(self, book_id, elapsed, position, options
                 end
                 deliver = deliver - seconds
             end
+            close_statement(stmt)
+            stmt = nil
+        end
+        if remainder > 0 then
+            local tail_payload = assert(encode(segments))
+            stmt = db:prepare([[
+                INSERT INTO read_time_online_tail
+                    (book_id, elapsed_seconds, capture_segments)
+                VALUES (?, ?, ?)
+                ON CONFLICT(book_id) DO UPDATE SET
+                    elapsed_seconds=excluded.elapsed_seconds,
+                    capture_segments=excluded.capture_segments
+            ]])
+            stmt:reset():bind(book_id, remainder, tail_payload):step()
+            close_statement(stmt)
+            stmt = nil
         end
         close_statement(stmt)
         stmt = nil
@@ -446,7 +563,7 @@ end
 -- flush=true and reserves complete intervals as hidden live rows. Close and
 -- suspend hand full intervals to replay while retaining only the short tail.
 function LibraryDB:stageOnlineReadTime(book_id, elapsed_seconds, position,
-        interval_seconds, flush, handoff_due)
+        interval_seconds, flush, handoff_due, captured_at)
     book_id = tostring(book_id or "")
     local elapsed = math.max(0, math.floor(tonumber(elapsed_seconds) or 0))
     if book_id == "" or (elapsed <= 0 and flush ~= true) then return false end
@@ -454,17 +571,19 @@ function LibraryDB:stageOnlineReadTime(book_id, elapsed_seconds, position,
         interval = interval_seconds,
         flush = flush == true,
         handoff_due = handoff_due == true,
+        captured_at = captured_at,
     })
 end
 
 -- A real offline boundary converts the private tail and newly elapsed time to
 -- the existing replay queue atomically.
-function LibraryDB:enqueueOfflineReadTime(book_id, elapsed_seconds, position)
+function LibraryDB:enqueueOfflineReadTime(book_id, elapsed_seconds, position, captured_at)
     book_id = tostring(book_id or "")
     local elapsed = math.max(0, math.floor(tonumber(elapsed_seconds) or 0))
     if book_id == "" then return false end
     return write_carried_read_time(self, book_id, elapsed, position, {
         offline = true,
+        captured_at = captured_at,
     })
 end
 
@@ -514,6 +633,7 @@ function LibraryDB:enqueueReadTime(book_id, elapsed_seconds, position, options)
     local remaining = math.floor(tonumber(elapsed_seconds) or 0)
     if book_id == "" or remaining <= 0 then return false end
     local limit = math.max(1, math.min(60, math.floor(tonumber(options and options.max_chunk_seconds) or 30)))
+    local segments = new_capture_segments(options and options.captured_at, remaining)
     local position_payload, encode_err = encode(position or {})
     if not position_payload then
         logger.warn("library_db read time encode failed:", encode_err)
@@ -524,18 +644,23 @@ function LibraryDB:enqueueReadTime(book_id, elapsed_seconds, position, options)
     local transaction_open = false
     local stmt
     local first_id
+    local queued_at = os.time()
     local ok, err = pcall(function()
         db:exec("BEGIN")
         transaction_open = true
         stmt = db:prepare([[
             INSERT INTO read_time_outbox
-                (book_id, elapsed_seconds, position_payload, created_at, state)
-            VALUES (?, ?, ?, ?, 'pending')
+                (book_id, elapsed_seconds, position_payload, created_at, state,
+                 capture_segments)
+            VALUES (?, ?, ?, ?, 'pending', ?)
         ]])
-        local created_at = os.time()
         while remaining > 0 do
             local seconds = math.min(limit, remaining)
-            stmt:reset():bind(book_id, seconds, position_payload, created_at):step()
+            local row_segments
+            row_segments, segments = take_capture_segments(segments, seconds)
+            local segment_payload = assert(encode(row_segments))
+            stmt:reset():bind(book_id, seconds, position_payload, queued_at,
+                segment_payload):step()
             if not first_id then
                 local id_stmt = db:prepare("SELECT last_insert_rowid()")
                 local id_row = id_stmt:reset():step()
@@ -564,7 +689,8 @@ function LibraryDB:nextReadTime()
     local item
     local ok, err = pcall(function()
         stmt = db:prepare([[
-            SELECT id, book_id, elapsed_seconds, position_payload, created_at
+            SELECT id, book_id, elapsed_seconds, position_payload, created_at,
+                   capture_segments
               FROM read_time_outbox
              WHERE state='pending' AND retry_after<=strftime('%s','now')
              ORDER BY id LIMIT 1
@@ -577,6 +703,7 @@ function LibraryDB:nextReadTime()
                 elapsed_seconds = tonumber(row[3]) or 0,
                 position = decode(row[4]) or {},
                 created_at = tonumber(row[5]) or 0,
+                capture_segments = row[6],
             }
         end
     end)
@@ -605,14 +732,16 @@ function LibraryDB:claimReadTime(owner, exact_id, refreshed_position)
         transaction_open = true
         if exact_id ~= nil then
             stmt = db:prepare([[
-                SELECT id, book_id, elapsed_seconds, position_payload, created_at, state
+                SELECT id, book_id, elapsed_seconds, position_payload, created_at,
+                       state, capture_segments
                   FROM read_time_outbox
                  WHERE id=? AND state IN ('pending','live_pending') LIMIT 1
             ]])
             stmt:reset():bind(tonumber(exact_id))
         else
             stmt = db:prepare([[
-                SELECT id, book_id, elapsed_seconds, position_payload, created_at
+                SELECT id, book_id, elapsed_seconds, position_payload, created_at,
+                       state, capture_segments
                   FROM read_time_outbox
                  WHERE state='pending' AND retry_after<=strftime('%s','now') ORDER BY id LIMIT 1
             ]])
@@ -626,25 +755,34 @@ function LibraryDB:claimReadTime(owner, exact_id, refreshed_position)
             local live = tostring(row[6] or "") == "live_pending"
             local position_payload = live and refreshed_payload or nil
             position_payload = position_payload or row[4]
+            local segments = stored_capture_segments(row[7], seconds, row[5])
             if not exact_id and seconds > 30 then
                 -- A 60-second live reservation may have gone offline before
                 -- its first POST. Replay that untouched duration in 30s slices.
+                local first_segments, remainder_segments = take_capture_segments(segments, 30)
                 stmt = db:prepare([[
-                    INSERT INTO read_time_outbox (book_id, elapsed_seconds, position_payload, created_at, state)
-                    VALUES (?, ?, ?, ?, 'pending')
+                    INSERT INTO read_time_outbox
+                        (book_id, elapsed_seconds, position_payload, created_at,
+                         state, capture_segments)
+                    VALUES (?, ?, ?, ?, 'pending', ?)
                 ]])
-                stmt:reset():bind(row[2], seconds - 30, row[4], row[5]):step()
+                local remainder_payload = assert(encode(remainder_segments))
+                stmt:reset():bind(row[2], seconds - 30, row[4], row[5],
+                    remainder_payload):step()
                 close_statement(stmt)
                 seconds = 30
+                segments = first_segments
             end
+            local segment_payload = assert(encode(segments))
             stmt = db:prepare([[
                 UPDATE read_time_outbox
                    SET state=?, claim_token=?, claimed_at=?, elapsed_seconds=?,
-                       position_payload=?
+                       position_payload=?, capture_segments=?
                  WHERE id=? AND state=?
             ]])
             stmt:reset():bind(live and "live_claimed" or "claimed",
-                token, os.time(), seconds, position_payload, tonumber(row[1]),
+                token, os.time(), seconds, position_payload, segment_payload,
+                tonumber(row[1]),
                 live and "live_pending" or "pending"):step()
             if changed_rows(db) == 1 then
                 item = {
@@ -652,6 +790,7 @@ function LibraryDB:claimReadTime(owner, exact_id, refreshed_position)
                     elapsed_seconds = seconds,
                     position = decode(position_payload) or {},
                     created_at = tonumber(row[5]) or 0,
+                    capture_segments = segment_payload,
                     claim_token = token, database_path = path,
                     account_key = account_key,
                     _fresh_online = live or nil,
@@ -696,7 +835,8 @@ function LibraryDB:ackReadTime(item, received_at)
         if affected == 1 and (tonumber(item.elapsed_seconds) or 0) > 0 then
             local received = received_at or os.time()
             local seconds = math.floor(tonumber(item.elapsed_seconds))
-            local captured = tonumber(item.created_at) or 0
+            local segments = stored_capture_segments(
+                item.capture_segments, seconds, item.created_at)
             local cst_date = require("weread.lib.read_stats").cst_fmt
             stmt = db:prepare([[
                 INSERT INTO read_time_receipt_days
@@ -706,10 +846,14 @@ function LibraryDB:ackReadTime(item, received_at)
                     online_seconds=online_seconds+excluded.online_seconds,
                     replay_seconds=replay_seconds+excluded.replay_seconds
             ]])
-            stmt:reset():bind(cst_date("%Y-%m-%d", received),
-                captured > 0 and cst_date("%Y-%m-%d", captured) or "",
-                item.book_id, item._fresh_online and seconds or 0,
-                item._fresh_online and 0 or seconds):step()
+            for _, segment in ipairs(segments) do
+                local captured = tonumber(segment.captured_at) or 0
+                local segment_seconds = math.floor(tonumber(segment.seconds) or 0)
+                stmt:reset():bind(cst_date("%Y-%m-%d", received),
+                    captured > 0 and cst_date("%Y-%m-%d", captured) or "",
+                    item.book_id, item._fresh_online and segment_seconds or 0,
+                    item._fresh_online and 0 or segment_seconds):step()
+            end
             close_statement(stmt)
             stmt = db:prepare([[
                 INSERT INTO sync_status_meta (name, value) VALUES (?, ?)
@@ -738,18 +882,20 @@ function LibraryDB:ackReadTime(item, received_at)
 end
 
 -- No backfill from the v2 lifetime counters: they contain no daily breakdown.
-function LibraryDB:readingTimeReceiptDays(since_ts)
+function LibraryDB:readingTimeReceiptDays(since_ts, basis, through_ts)
     local db = self:open()
     if not db then return nil end
     local stmt, days = nil, {}
     local ok = pcall(function()
-        local since = require("weread.lib.read_stats").cst_fmt("%Y-%m-%d", since_ts)
-        stmt = db:prepare([[
-            SELECT received_day, SUM(online_seconds), SUM(replay_seconds)
-              FROM read_time_receipt_days WHERE received_day>=?
-             GROUP BY received_day ORDER BY received_day
-        ]])
-        local row = stmt:reset():bind(since):step()
+        local cst_fmt = require("weread.lib.read_stats").cst_fmt
+        local day_column = basis == "captured" and "captured_day" or "received_day"
+        stmt = db:prepare(([[
+            SELECT %s AS day, SUM(online_seconds), SUM(replay_seconds)
+              FROM read_time_receipt_days WHERE %s BETWEEN ? AND ?
+             GROUP BY day ORDER BY day
+        ]]):format(day_column, day_column))
+        local row = stmt:reset():bind(cst_fmt("%Y-%m-%d", since_ts),
+            through_ts and cst_fmt("%Y-%m-%d", through_ts) or "9999-12-31"):step()
         while row do
             days[#days + 1] = { day = row[1], online_seconds = tonumber(row[2]),
                 replay_seconds = tonumber(row[3]) }
@@ -840,6 +986,68 @@ function LibraryDB:rejectReadTime(item, err)
     return ok and affected == 1
 end
 
+local function review_record(row, database_path)
+    return {
+        database_path = database_path, id = tonumber(row[1]), book_id = tostring(row[2]),
+        elapsed_seconds = tonumber(row[3]) or 0,
+        created_at = tonumber(row[4]) or 0,
+        state = tostring(row[5]), reason = safe_queue_reason(row[6]),
+    }
+end
+
+function LibraryDB:readTimeReviewPage(cursor_id, direction)
+    direction = direction or "first"
+    local condition, order
+    if direction == "first" then
+        condition, order = "", "ASC"
+    elseif direction == "exact" then
+        condition, order = "AND id=?", "ASC"
+    elseif direction == "next" then
+        condition, order = "AND id>?", "ASC"
+    elseif direction == "previous" then
+        condition, order = "AND id<?", "DESC"
+    else
+        return nil
+    end
+    if direction ~= "first" and tonumber(cursor_id) == nil then return nil end
+    local db = self:open()
+    if not db then return nil end
+    local stmt
+    local database_path = self:databasePath()
+    local record, position, total
+    local ok, err = pcall(function()
+        stmt = db:prepare(([=[
+            WITH selected AS (
+                SELECT id, book_id, elapsed_seconds, created_at, state, last_error
+                  FROM read_time_outbox
+                 WHERE state IN ('unknown','rejected') %s
+                 ORDER BY id %s LIMIT 1
+            )
+            SELECT selected.*,
+                   (SELECT COUNT(*) FROM read_time_outbox queue
+                     WHERE queue.state IN ('unknown','rejected')
+                       AND queue.id<=selected.id),
+                   (SELECT COUNT(*) FROM read_time_outbox queue
+                     WHERE queue.state IN ('unknown','rejected'))
+              FROM selected
+        ]=]):format(condition, order))
+        local query = stmt:reset()
+        if direction ~= "first" then query:bind(math.floor(tonumber(cursor_id))) end
+        local row = query:step()
+        if row then
+            record = review_record(row, database_path)
+            position, total = tonumber(row[7]) or 1, tonumber(row[8]) or 1
+        end
+    end)
+    close_statement(stmt)
+    pcall(function() db:close() end)
+    if not ok then
+        logger.warn("library_db read time review page failed:", err)
+        return nil
+    end
+    return record, position, total
+end
+
 function LibraryDB:listReadTimeReview()
     local db = self:open()
     if not db then return {} end
@@ -854,12 +1062,7 @@ function LibraryDB:listReadTimeReview()
         ]])
         local row = stmt:reset():step()
         while row do
-            rows[#rows + 1] = {
-                database_path = database_path, id = tonumber(row[1]), book_id = tostring(row[2]),
-                elapsed_seconds = tonumber(row[3]) or 0,
-                created_at = tonumber(row[4]) or 0,
-                state = tostring(row[5]), reason = safe_queue_reason(row[6]),
-            }
+            rows[#rows + 1] = review_record(row, database_path)
             row = stmt:step()
         end
     end)
