@@ -26,6 +26,67 @@ local paths = { db:databasePath() }
 local before_midnight = 1796054390
 local midnight = before_midnight + 10
 
+-- A short morning session can share a wire chunk with the afternoon one.
+-- Reopening the database must preserve the gap as well as the date.
+assert(db:stageOnlineReadTime("apart", 10, {}, 30, false, false, midnight + 3600))
+local _, apart_id = db:stageOnlineReadTime("apart", 20, {}, 30, true, false, midnight + 36000)
+local separate = assert(LibraryDB:new(settings):claimReadTime("reader", apart_id))
+local intervals = require("json").decode(separate.capture_segments)
+assert(#intervals == 2 and intervals[1].captured_at == midnight + 3600
+    and intervals[1].seconds == 10 and intervals[2].captured_at == midnight + 36000
+    and intervals[2].seconds == 20, "two sessions separated by hours became one continuous span")
+assert(db:ackReadTime(separate, midnight + 36020))
+local captured_days = assert(db:readingTimeRecordedDays(midnight, midnight))
+assert(captured_days["2026-12-01"] == 30, "confirming an upload erased measured reading time")
+-- A new account starts with no reconstructed history. Measured intervals
+-- survive dismissal/receipts and do not multiply on a retry or a tail flush.
+local separate_account = account
+account = { user_vid = unique .. "-recorded" }
+paths[#paths + 1] = db:databasePath()
+assert(next(db:readingTimeRecordedDays(before_midnight, midnight)) == nil)
+assert(db:enqueueOfflineReadTime("fixture", 40, {}, before_midnight))
+assert(db:enqueueOfflineReadTime("fixture", 20, {}, midnight + 30))
+assert(db:stageOnlineReadTime("fixture", 6, {}, 30, false, false, midnight + 3600))
+assert(db:stageOnlineReadTime("fixture", 0, {}, 30, true, true, midnight + 3606))
+local recorded = assert(LibraryDB:new(settings):readingTimeRecordedDays(before_midnight, midnight))
+assert(recorded["2026-11-30"] == 10 and recorded["2026-12-01"] == 56)
+local measured_db = assert(db:open())
+local ranges = measured_db:prepare([[
+    SELECT started_at, ended_at FROM read_time_intervals ORDER BY started_at
+]])
+for _, expected in ipairs({
+        {before_midnight, midnight}, {midnight, midnight + 50}, {midnight + 3600, midnight + 3606}}) do
+    local range = ranges:step()
+    assert(tonumber(range[1]) == expected[1] and tonumber(range[2]) == expected[2])
+end
+assert(not ranges:step(), "a continuous reading session grew a row for each tick")
+ranges:close()
+measured_db:exec([[CREATE TRIGGER refuse_outbox BEFORE INSERT ON read_time_outbox
+    BEGIN SELECT RAISE(ABORT, 'fixture'); END]])
+measured_db:close()
+assert(not db:enqueueOfflineReadTime("fixture", 30, {}, midnight + 3606))
+assert(db:readingTimeRecordedDays(midnight, midnight)["2026-12-01"] == 56,
+    "a failed queue write kept a partial reading interval")
+account = separate_account
+
+-- Upgrading the shipped v5 schema must leave its queued and receipted time
+-- intact without inventing a timeline for already delivered activity.
+account = { user_vid = unique .. "-v5" }
+paths[#paths + 1] = db:databasePath()
+assert(db:enqueueReadTime("legacy-v5", 11, {}, {}))
+local old_db = assert(db:open())
+old_db:exec("DROP TABLE read_time_intervals")
+old_db:exec([[INSERT INTO read_time_receipt_days VALUES ('2026-12-01','2026-11-30','legacy-v5',0,90)]])
+old_db:exec("PRAGMA user_version=5")
+old_db:close()
+local upgraded = LibraryDB:new(settings)
+assert(next(upgraded:readingTimeRecordedDays(before_midnight, midnight)) == nil)
+assert(upgraded:nextReadTime().elapsed_seconds == 11
+    and upgraded:readingTimeReceiptDays(before_midnight, "captured", midnight)[1].replay_seconds == 90)
+assert(upgraded:enqueueOfflineReadTime("legacy-v5", 5, {}, midnight + 60))
+assert(upgraded:readingTimeRecordedDays(before_midnight, midnight)["2026-12-01"] == 5)
+account = separate_account
+
 -- One offline capture spanning midnight keeps the ordinary 30-second wire
 -- chunk, while its local provenance still splits ten seconds before midnight
 -- and thirty after it.

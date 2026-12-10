@@ -69,6 +69,7 @@ local result_messages = {
     probe_worker_unavailable = "KOReader could not start the background connection check.",
     probe_worker_failed = "The background connection check did not finish.",
     unconfirmed = "WeRead did not confirm the upload.",
+    receipt_not_saved = "WeRead replied successfully, but this Kindle could not save the receipt. Check the record before retrying.",
     progress_failed = "Could not sync reading progress with WeRead.",
     unknown = "The upload result is uncertain. Check these records in WeRead before retrying.",
     conflict = "Sync paused. Choose which reading progress to keep to continue.",
@@ -251,10 +252,10 @@ local function cloudDays(client, months)
     return values, month_state
 end
 
-local function reconciliationText(days, recorded, received, cloud_values, month_state, api_available)
+local function reconciliationText(days, measured, recorded, received, cloud_values, month_state, api_available)
     local recorded_by_day, received_by_day = receiptMap(recorded), receiptMap(received)
     local lines = {
-        _("Kindle recorded time and upload receipts are shown by their own dates (Beijing time). Both include confirmed seconds only."),
+        _("Kindle measures reading time before upload. Recorded intervals are available from this update onward. Dates use Beijing time."),
         _("Older records use the queue date. Seconds with no known recording date appear only under receipts."),
         _("WeRead reports one daily total for all your devices. Compare it before and after an upload to see the change."),
         "",
@@ -281,7 +282,10 @@ local function reconciliationText(days, recorded, received, cloud_values, month_
         else
             cloud_text = _("cloud daily detail unavailable")
         end
-        lines[#lines + 1] = T(_("%1  Kindle recorded %2 · %3"), item.day, captured_text, cloud_text)
+        lines[#lines + 1] = T(_("%1  Receipts by reading day %2 · %3"), item.day, captured_text, cloud_text)
+        if measured and measured[item.day] then
+            local_text = T(_("Kindle measured %1"), duration(measured[item.day])) .. " · " .. local_text
+        end
         lines[#lines + 1] = local_text
     end
     return table.concat(lines, "\n")
@@ -297,6 +301,7 @@ function M:showReadingTimeReconciliation(now, latest)
     latest = latest or now
     local days, months = recentDays(now)
     local since = now - 6 * DAY_SECONDS
+    local measured = self.library_db:readingTimeRecordedDays(since, now)
     local recorded = self.library_db:readingTimeReceiptDays(since, "captured", now)
     local received = self.library_db:readingTimeReceiptDays(since, "received", now)
     local api_available = self.settings:is_api_configured()
@@ -322,7 +327,7 @@ function M:showReadingTimeReconciliation(now, latest)
             }},
         }
         addStatusText(dialog, reconciliationText(
-            days, recorded, received, cloud_values, month_state, api_available))
+            days, measured, recorded, received, cloud_values, month_state, api_available))
         UIManager:show(dialog)
     end
     if not api_available then
@@ -352,7 +357,8 @@ function M:showReadingTimeReconciliation(now, latest)
 end
 
 local function reviewText(record, index, total)
-    local state = record.state == "unknown"
+    local state = record.reason == "receipt_not_saved" and _("WeRead returned a success receipt")
+        or record.state == "unknown"
         and _("WeRead reply was not received") or _("WeRead rejected this record")
     local when = record.created_at and record.created_at > 0
         and os.date("%Y-%m-%d %H:%M", record.created_at) or _("Unknown time")
@@ -362,7 +368,8 @@ local function reviewText(record, index, total)
         T(_("Reading time: %1 s"), record.elapsed_seconds or 0),
         T(_("Recorded at: %1"), when),
         T(_("Status: %1"), state),
-        T(_("Reason: %1"), record.reason or _("Unknown")),
+        T(_("Reason: %1"), record.reason == "receipt_not_saved" and _("The receipt could not be saved on this Kindle.")
+            or record.reason or _("Unknown")),
     }, "\n")
 end
 
@@ -394,8 +401,13 @@ function M:showReadTimeReview(records, index)
         if self.library_db:accountKey() ~= account_key then return false end
         local selected, position, count = self.library_db:readTimeReviewPage(
             cursor_id, direction)
-        selected = SyncStatus.reviewRecord(self, review_status, selected)
         if not selected then return false end
+        if record and record.book_id == selected.book_id then
+            selected.title = record.title
+        else
+            selected = SyncStatus.reviewRecord(self, review_status, selected)
+            if not selected then return false end
+        end
         record, index, total = selected, position, count
         return true
     end
@@ -449,6 +461,7 @@ function M:showReadTimeReview(records, index)
         confirm = require("ui/widget/confirmbox"):new{
             text = warning,
             ok_text = retry and _("Retry anyway") or _("Mark handled"),
+            keep_dialog_open = true, -- Close before opening the next screen.
             ok_callback = self:safeCallback(retry and _("Retry anyway") or _("Mark handled"), function()
                 UIManager:close(confirm)
                 local ok

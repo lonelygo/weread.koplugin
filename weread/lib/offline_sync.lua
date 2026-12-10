@@ -755,6 +755,8 @@ function Sync:gate(kind, context)
         if attempt then
             if outcome.accepted == true then
                 attempt.accepted = true
+            elseif error_kind == "receipt_not_saved" then
+                attempt.failure = "receipt_not_saved"
             elseif time_row and error_kind == "context" then
                 attempt.row_reason = "time_position_pending"
             elseif error_kind == "authentication" then

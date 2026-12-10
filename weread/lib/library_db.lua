@@ -12,7 +12,7 @@ end
 
 local LibraryDB = {}
 LibraryDB.__index = LibraryDB
-local SCHEMA_VERSION = 5
+local SCHEMA_VERSION = 6
 local CST_OFFSET_SECONDS = 8 * 60 * 60
 -- Shared by every LibraryDB object in this KOReader process. Rows carrying a
 -- different token came from a crashed/restarted process and can be recovered
@@ -102,10 +102,10 @@ local function append_capture_segment(segments, captured_at, seconds)
     captured_at = math.floor(finite_number(captured_at, 0))
     if captured_at <= 0 then captured_at = 0 end
     local previous = segments[#segments]
-    local same_day = previous and ((previous.captured_at <= 0 and captured_at <= 0)
-        or (previous.captured_at > 0 and captured_at > 0
+    local adjacent = previous and ((previous.captured_at == 0 and captured_at == 0)
+        or (previous.captured_at > 0 and previous.captured_at + previous.seconds == captured_at
             and capture_day(previous.captured_at) == capture_day(captured_at)))
-    if same_day then
+    if adjacent then
         previous.seconds = previous.seconds + seconds
     else
         segments[#segments + 1] = { captured_at = captured_at, seconds = seconds }
@@ -177,7 +177,7 @@ local function safe_queue_reason(value)
     if http_status then parts[#parts + 1] = "HTTP " .. http_status end
     if error_code then parts[#parts + 1] = "errCode=" .. error_code:sub(1, 16) end
     if #parts > 0 then return table.concat(parts, ", ") end
-    for _, reason in ipairs({ "interrupted_claim", "report_abandoned", "server_rejected", "missing_result", "timeout" }) do
+    for _, reason in ipairs({ "interrupted_claim", "report_abandoned", "server_rejected", "missing_result", "timeout", "receipt_not_saved" }) do
         if text:find(reason, 1, true) then return reason end
     end
     return "unknown"
@@ -195,9 +195,13 @@ end
 -- stable database that can be reused when the user switches back.
 function LibraryDB:accountKey()
     local account = self.settings:get("account", {})
-    local user_vid = type(account) == "table" and account.user_vid or nil
-    if user_vid == nil or tostring(user_vid) == "" then return nil end
-    return string.sub(Crypto.sha256_hex("weread-library:" .. tostring(user_vid)), 1, 20)
+    local vid = type(account) == "table" and tostring(account.user_vid or "") or ""
+    if self.cached_vid ~= vid then
+        self.cached_account_key = vid ~= ""
+            and Crypto.sha256_hex("weread-library:" .. vid):sub(1, 20) or nil
+        self.cached_vid = vid
+    end
+    return self.cached_account_key
 end
 
 function LibraryDB:databasePath()
@@ -249,6 +253,21 @@ function LibraryDB:open()
         if version >= SCHEMA_VERSION then return end
         db:exec("PRAGMA journal_mode=WAL")
         db:exec("BEGIN IMMEDIATE")
+        db:exec([[
+            CREATE TABLE IF NOT EXISTS read_time_intervals (
+                id INTEGER PRIMARY KEY,
+                reading_day INTEGER NOT NULL,
+                book_id TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER NOT NULL CHECK (ended_at > started_at)
+            )
+        ]])
+        db:exec("CREATE INDEX IF NOT EXISTS read_interval_end ON read_time_intervals(reading_day, book_id, ended_at)")
+        if version == 5 then
+            db:exec("PRAGMA user_version=" .. SCHEMA_VERSION)
+            db:exec("COMMIT")
+            return
+        end
         db:exec([[
             CREATE TABLE IF NOT EXISTS books (
                 book_id           TEXT PRIMARY KEY,
@@ -448,6 +467,28 @@ function LibraryDB:onlineReadTail(book_id)
     return ok and math.max(0, seconds) or 0
 end
 
+-- Keep the measured timeline independently of delivery. An interval can be
+-- extended only by a measurement starting exactly at its end on the same day.
+local function record_intervals(db, book_id, segments)
+    if not segments[1] or segments[1].captured_at <= 0 then return end
+    local stmt = db:prepare([[
+        INSERT INTO read_time_intervals(id, reading_day, book_id, started_at, ended_at)
+        VALUES ((SELECT id FROM read_time_intervals
+                  WHERE reading_day=? AND book_id=? AND ended_at=? ORDER BY id DESC LIMIT 1),
+                ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET ended_at=excluded.ended_at
+    ]])
+    local ok, err = pcall(function()
+        for _, segment in ipairs(segments) do
+            local start = segment.captured_at
+            local day = capture_day(start)
+            stmt:reset():bind(day, book_id, start, day, book_id, start, start + segment.seconds):step()
+        end
+    end)
+    close_statement(stmt)
+    if not ok then error(err, 0) end
+end
+
 local function write_carried_read_time(self, book_id, elapsed, position, options)
     options = options or {}
     local interval = math.max(1, math.floor(tonumber(options.interval) or 30))
@@ -473,7 +514,9 @@ local function write_carried_read_time(self, book_id, elapsed, position, options
         local row = stmt:reset():bind(book_id):step()
         local carried = row and math.max(0, tonumber(row[1]) or 0) or 0
         local segments = stored_capture_segments(row and row[2], carried, 0)
-        for _, segment in ipairs(new_capture_segments(captured_at, elapsed)) do
+        local measured = new_capture_segments(captured_at, elapsed)
+        record_intervals(db, book_id, measured)
+        for _, segment in ipairs(measured) do
             append_capture_segment(segments, segment.captured_at, segment.seconds)
         end
         local total = carried + elapsed
@@ -648,6 +691,7 @@ function LibraryDB:enqueueReadTime(book_id, elapsed_seconds, position, options)
     local ok, err = pcall(function()
         db:exec("BEGIN")
         transaction_open = true
+        record_intervals(db, book_id, segments)
         stmt = db:prepare([[
             INSERT INTO read_time_outbox
                 (book_id, elapsed_seconds, position_payload, created_at, state,
@@ -713,7 +757,7 @@ function LibraryDB:nextReadTime()
     return ok and item or nil
 end
 
-function LibraryDB:claimReadTime(owner, exact_id, refreshed_position)
+function LibraryDB:claimReadTime(owner, exact_id, refreshed_position, live_only)
     local path = self:databasePath()
     local account_key = self:accountKey()
     local db = self:open()
@@ -750,7 +794,7 @@ function LibraryDB:claimReadTime(owner, exact_id, refreshed_position)
         local row = stmt:step()
         close_statement(stmt)
         stmt = nil
-        if row then
+        if row and (not live_only or row[6] == "live_pending") then
             local seconds = tonumber(row[3]) or 0
             local live = tostring(row[6] or "") == "live_pending"
             local position_payload = live and refreshed_payload or nil
@@ -879,6 +923,27 @@ function LibraryDB:ackReadTime(item, received_at)
     if not ok then logger.warn("library_db read time ack failed:", err)
     elseif affected == 1 then status_changed(self) end
     return ok and affected == 1
+end
+
+function LibraryDB:readingTimeRecordedDays(since_ts, through_ts)
+    local db = self:open()
+    if not db then return nil end
+    local stmt, days = nil, {}
+    local ok = pcall(function()
+        stmt = db:prepare([[
+            SELECT reading_day, SUM(ended_at - started_at) FROM read_time_intervals
+             WHERE reading_day BETWEEN ? AND ? GROUP BY reading_day
+        ]])
+        local row = stmt:reset():bind(capture_day(since_ts), capture_day(through_ts)):step()
+        while row do
+            local day = os.date("!%Y-%m-%d", tonumber(row[1]) * 86400)
+            days[day] = tonumber(row[2])
+            row = stmt:step()
+        end
+    end)
+    close_statement(stmt)
+    pcall(function() db:close() end)
+    return ok and days or nil
 end
 
 -- No backfill from the v2 lifetime counters: they contain no daily breakdown.

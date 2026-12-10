@@ -42,7 +42,10 @@ local library_db = {
     end,
     pendingOfflineBook = function() return queued and queued.book_id or nil end,
     claimReadTime = function() return online and queued or nil end,
-    ackReadTime = function(_self, item) acked = item.id end,
+    ackReadTime = function(_self, item)
+        acked = item.id
+        return true
+    end,
     quarantineReadTime = function(_self, item, err)
         quarantined = { item.id, err }
     end,

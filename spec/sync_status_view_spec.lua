@@ -12,6 +12,7 @@ package.loaded["weread.lib.plugin_util"] = {
 local status
 local review_books = {}
 local review_list_calls = 0
+local review_title_reads = 0
 package.loaded["weread.lib.sync_status"] = {
     get = function() return status end,
     invalidateOffline = function() end,
@@ -21,6 +22,8 @@ package.loaded["weread.lib.sync_status"] = {
         return status.review_records or {}
     end,
     reviewRecord = function(_plugin, _status, record)
+        if not record then return end
+        review_title_reads = review_title_reads + 1
         record.title = record.title or ("Book " .. tostring(record.book_id))
         return record
     end,
@@ -62,7 +65,17 @@ package.loaded["ui/widget/buttondialog"] = {
         return options
     end,
 }
-package.loaded["ui/widget/confirmbox"] = package.loaded["ui/widget/buttondialog"]
+package.loaded["ui/widget/confirmbox"] = {
+    new = function(_, options)
+        options.pressOK = function(self)
+            self.ok_callback()
+            if not self.keep_dialog_open then
+                package.loaded["ui/uimanager"]:close(self)
+            end
+        end
+        return options
+    end,
+}
 package.loaded["ui/widget/textboxwidget"] = {
     new = function(_, options)
         options.getSize = function() return { h = 120 } end
@@ -89,6 +102,10 @@ local retry_ids, handled_ids = {}, {}
 local account_key = "account-a"
 view.library_db = {
     accountKey = function() return account_key end,
+    readingTimeRecordedDays = function(_, since, through)
+        assert(through - since == 6 * 86400)
+        return { ["2026-11-27"] = 75 }
+    end,
     readingTimeReceiptDays = function(_, since, basis, through)
         assert(through - since == 6 * 86400, "comparison must read only the displayed seven dates")
         if basis == "captured" then
@@ -175,8 +192,9 @@ assert(not opened and uploads == 1)
 
 view:showReadingTimeReconciliation(fixed_now)
 assert(not busy and opened.title == "阅读时长入账核对")
-assert(opened.body.text:find("2026-11-27　Kindle 记录 30 秒", 1, true)
-    and opened.body.text:find("2026-11-28　Kindle 记录 — · 云端全设备 0 秒\n本机回执 30 秒", 1, true),
+assert(opened.body.text:find("2026-11-27　按阅读日获回执 30 秒", 1, true)
+    and opened.body.text:find("本机计时 1 分钟 15 秒", 1, true)
+    and opened.body.text:find("2026-11-28　按阅读日获回执 — · 云端全设备 0 秒\n本机回执 30 秒", 1, true),
     "Friday reading appeared under the Saturday upload date")
 assert(opened.body.text:find("2026-11-28", 1, true)
     and opened.body.text:find("本机回执 30 秒", 1, true)
@@ -305,7 +323,7 @@ assert(opened.buttons[2][2].text == "标记已处理"
     and opened.buttons[2][3].text == "仍然重试")
 opened.buttons[2][3].callback()
 assert(opened.text:find("可能重复增加阅读时长", 1, true))
-opened.ok_callback()
+opened:pressOK()
 assert(retry_ids[1] == 1 and uploads == 2,
     "explicit ambiguous retry did not schedule the selected record")
 view:showOfflineSyncStatus()
@@ -314,7 +332,7 @@ opened.buttons[1][2].callback()
 review_dialog = opened
 opened.buttons[2][2].callback()
 assert(opened.text:find("不会上传", 1, true))
-opened.ok_callback()
+opened:pressOK()
 assert(handled_ids[1] == 1 and status.review_records[1].id == 2,
     "mark handled removed the wrong review record")
 assert(opened == review_dialog and opened.body.text:find("书籍：海边的夜晚", 1, true),
@@ -334,7 +352,7 @@ view.library_db.readTimeReviewPage = function(_self, cursor, direction)
     for removed_id in pairs(removed) do
         if removed_id <= id then position = position - 1 end
     end
-    return { database_path = "mock", id = id, book_id = tostring(id),
+    return { database_path = "mock", id = id, book_id = tostring(id <= 2 and 1 or id),
         elapsed_seconds = 30, created_at = os.time(), state = "unknown", reason = "timeout" },
         position, 1001 - (removed[2] and 1 or 0)
 end
@@ -344,6 +362,7 @@ view.library_db.dismissReadTimeReview = function(_self, record)
 end
 status.account_key, status.available = account_key, true
 local list_calls_before_page = review_list_calls
+local titles_before_page = review_title_reads
 view:showReadTimeReview()
 local paged_dialog = opened
 assert(page_calls == 1 and review_list_calls == list_calls_before_page
@@ -352,8 +371,10 @@ assert(page_calls == 1 and review_list_calls == list_calls_before_page
 opened.buttons[1][2].callback()
 assert(opened == paged_dialog and page_calls == 2
     and opened.body.text:find("第 2 条，共 1001 条", 1, true))
+assert(review_title_reads == titles_before_page + 1,
+    "every consecutive record for the same book reloaded its metadata")
 opened.buttons[2][2].callback()
-opened.ok_callback()
+opened:pressOK()
 assert(opened == paged_dialog and page_calls == 3
     and opened.body.text:find("第 2 条，共 1000 条", 1, true)
     and opened.body.text:find("书籍：Book 3", 1, true),

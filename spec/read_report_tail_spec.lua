@@ -457,8 +457,87 @@ assert(ack_values.books["ack-book"].pending_upload_position == nil
     and immediate_status.last_confirmed_at == 12345,
     "one live receipt did not clear matching progress and immediately publish synced state")
 
+-- The first foreground tick after a missed NetworkConnected closes the old
+-- span. Its receipt must not publish a live position or jump older queue rows.
+account = { user_vid = unique .. "-missed-restore" }
+local reconnect_path = reopened:databasePath()
+active_clock, network_online, interval = 900, false, 30
+local reconnect = new_report()
+local operations = {}
+reconnect.gate = function(_kind, context)
+    operations[#operations + 1] = context.operation
+    return true, function() end
+end
+reconnect.capture_position_provider = function()
+    return { book_id = "book", chapter_uid = 2, chapter_offset = 55 }
+end
+assert(reconnect:start("reader_ready"))
+assert(reconnect:on_network_disconnected())
+local stored, oldest_id = reopened:enqueueOfflineReadTime("book", 9, {}, 850)
+assert(stored and oldest_id)
+active_clock, network_online, callback = 930, true, nil
+local can_replay, _, send_position, prior = reconnect:_precheck()
+assert(can_replay and operations[1] == "reading_time" and prior.id == oldest_id
+    and not prior._fresh_online and send_position == nil,
+    "missed reconnect promoted offline reading to a live position write")
+assert(reconnect:_apply_queued_outcome(prior, { accepted = true }) and callback == nil)
+active_clock = 931
+local replayed, _, next_position, historic = reconnect:_precheck(true)
+assert(replayed and historic.elapsed_seconds == 30 and historic.position.chapter_offset == 55
+    and not historic._fresh_online and next_position == nil)
+assert(reconnect:_apply_queued_outcome(historic, { accepted = true }))
+active_clock = 960
+local can_report, _, live_position, live_again = reconnect:_precheck()
+assert(can_report and live_again._fresh_online and live_position.chapter_uid == 5
+    and operations[#operations] == "live_reading_time",
+    "normal online reporting did not resume after a missed network event")
+assert(reconnect:_apply_queued_outcome(live_again, { accepted = true }) and callback ~= nil)
+local _, changed_id = reopened:stageOnlineReadTime("book", 30, position30, 30, true)
+assert(reopened:releaseLiveReadTime(changed_id))
+assert(not reopened:claimReadTime("reader", changed_id, position5, true),
+    "a live writer claimed a row already handed back to replay")
+local queued_again = assert(reopened:claimReadTime("replay"))
+assert(queued_again.position.chapter_offset == position30.chapter_offset
+    and reopened:ackReadTime(queued_again))
+
+-- A success reply can arrive while local receipt storage is failing. Keep
+-- the row for review and release the writer without claiming completion.
+local _, fail_id = reopened:stageOnlineReadTime("book", 30, position30, 30, true, false, 960)
+local failed_ack = assert(reopened:claimReadTime("reader", fail_id))
+local writer_result
+failed_ack._network_lease = function(result) writer_result = result end
+local tx = assert(reopened:open())
+tx:exec([[CREATE TRIGGER fail_local_ack BEFORE INSERT ON read_time_receipt_days
+    BEGIN SELECT RAISE(ABORT, 'fixture'); END]])
+tx:close()
+local ack_count_before = reconnect.count
+assert(not reconnect:_apply_queued_outcome(failed_ack, { accepted = true, write_attempted = true })
+    and reconnect.count == ack_count_before and writer_result and not writer_result.accepted,
+    "a failed local receipt transaction announced sync success")
+local held_receipt = reopened:readTimeReviewPage(nil, "first")
+assert(held_receipt and held_receipt.id == fail_id and held_receipt.state == "unknown"
+    and not reopened:nextReadTime() and held_receipt.reason == "receipt_not_saved",
+    "a known submission became replayable after its receipt could not be saved")
+
+-- Losing the web credentials must not stall the local checkpoint clock for
+-- an already identified account. Restarting after the checkpoint keeps it.
+account = { user_vid = unique .. "-offline-auth" }
+local auth_path = reopened:databasePath()
+local unauthenticated = new_report()
+assert(unauthenticated:start("reader_ready"))
+settings.is_cookie_configured = function() return false end
+active_clock = 990
+assert(not unauthenticated:_precheck())
+local checkpoint = LibraryDB:new(settings):nextReadTime()
+assert(checkpoint and checkpoint.elapsed_seconds == 30
+    and unauthenticated.last_accounted_at == 990,
+    "missing web credentials discarded the periodic offline checkpoint")
+assert(not unauthenticated:_precheck() and reopened:readTimeStatus().pending == 30,
+    "checking login twice duplicated the checkpoint")
+settings.is_cookie_configured = function() return true end
+
 for _, path in ipairs({ path_a, path_offline_handoff, path_b, path_c, path_boundary_old,
-        path_boundary_new, path_boundary_missed, path_migration, ack_path }) do
+        path_boundary_new, path_boundary_missed, path_migration, ack_path, reconnect_path, auth_path }) do
     os.remove(path)
     os.remove(path .. "-wal")
     os.remove(path .. "-shm")

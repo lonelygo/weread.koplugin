@@ -12,6 +12,24 @@ local settings = {
     get = function() return account end,
 }
 local db = LibraryDB:new(settings)
+local initial_vid = account.user_vid
+local crypto = require("weread.lib.crypto")
+local hash = crypto.sha256_hex
+local hashes = 0
+crypto.sha256_hex = function(input)
+    hashes = hashes + 1
+    return hash(input)
+end
+local initial_key = db:accountKey()
+assert(db:accountKey() == initial_key and hashes == 1,
+    "an unchanged login recomputed its digest for every review operation")
+account.user_vid = nil
+assert(db:accountKey() == nil, "signed-out review reused a previous account")
+account.user_vid = initial_vid .. "-new"
+assert(db:accountKey() ~= initial_key, "mutating the account table reused the old digest")
+account.user_vid = initial_vid
+assert(db:accountKey() == initial_key)
+crypto.sha256_hex = hash
 local path = db:databasePath()
 local connection = assert(db:open())
 connection:exec("BEGIN")

@@ -736,10 +736,10 @@ function ReadReport:_capture_active_time(position, options)
             position = self.position_provider(self.current_book_id)
         end
     end
-    local first_id
+    local live_id
     if self.library_db and type(self.library_db.enqueueReadTime) == "function"
         and self.current_book_id then
-        local queued
+        local queued, first_id
         local modern_offline = false
         local missed_restore = not options.force_offline
             and self.network_offline and positively_online
@@ -771,6 +771,9 @@ function ReadReport:_capture_active_time(position, options)
         if not queued then
             return 0
         end
+        -- The foreground tick may have discovered a reconnect while capturing
+        -- the last offline span. Only a live reservation may skip the queue.
+        if connected and not options.handoff_due then live_id = first_id end
         if missed_restore then
             -- This capture closes the observed offline span into durable replay.
             -- Later captures resume the healthy online-tail path even though the
@@ -787,7 +790,7 @@ function ReadReport:_capture_active_time(position, options)
         end
     end
     self.last_accounted_at = self.last_accounted_at + elapsed
-    return elapsed, first_id
+    return elapsed, live_id
 end
 
 function ReadReport:capture_for_manual()
@@ -947,6 +950,9 @@ function ReadReport:_precheck(replay_only)
     self.current_book_source = source
 
     if not self.settings:is_cookie_configured() then
+        if not replay_only and self:_account_key() then
+            self:_capture_active_time(nil, { force_offline = true })
+        end
         self:_set_error("cookie not configured", "authentication", "read report skipped:")
         return false
     end
@@ -1033,7 +1039,8 @@ function ReadReport:_precheck(replay_only)
         end
         local queued = self.library_db:claimReadTime(
             self.session_id, fresh_online and fresh_id or nil,
-            fresh_online and position or nil)
+            fresh_online and position or nil,
+            fresh_online and type(self.library_db.stageOnlineReadTime) == "function")
         if queued then
             if (fresh_online and fresh_id
                     and tonumber(queued.id) ~= tonumber(fresh_id))
@@ -1337,14 +1344,14 @@ function ReadReport:_apply_job_outcome(job, outcome)
 end
 
 function ReadReport:_apply_queued_outcome(queued, outcome)
-    local accepted = self:_apply_outcome(outcome)
+    local received = type(outcome) == "table" and outcome.accepted == true
     local settled
     if queued and not queued._fresh_online and type(outcome) == "table"
-        and (accepted or outcome.write_attempted) then
+        and (received or outcome.write_attempted) then
         self.next_replay_at = (outcome.write_started_at or self.active_now()) + REPLAY_START_INTERVAL
     end
     if queued and self.library_db then
-        if accepted and type(self.library_db.ackReadTime) == "function" then
+        if received and type(self.library_db.ackReadTime) == "function" then
             local received_at = self.now()
             settled = self.library_db:ackReadTime(queued, received_at)
             if settled then
@@ -1366,6 +1373,16 @@ function ReadReport:_apply_queued_outcome(queued, outcome)
                 -- aggregate status can publish a fully-synced timestamp now,
                 -- rather than waiting for the next reading-time receipt.
                 require("weread.lib.sync_status").noteAck(self, received_at)
+            else
+                -- The server already received the POST. A local write error
+                -- must not announce completion or put it back into replay.
+                outcome.accepted = false
+                outcome.write_attempted = true
+                outcome.error_kind = "receipt_not_saved"
+                outcome.error = "receipt_not_saved"
+                if self.library_db.quarantineReadTime then
+                    settled = self.library_db:quarantineReadTime(queued, outcome.error)
+                end
             end
         elseif type(outcome) == "table"
             and outcome.error_kind == "rejected"
@@ -1393,6 +1410,7 @@ function ReadReport:_apply_queued_outcome(queued, outcome)
             end
         end
     end
+    local accepted = self:_apply_outcome(outcome)
     local lease = queued and queued._network_lease or nil
     if lease ~= nil then
         queued._network_lease = nil
