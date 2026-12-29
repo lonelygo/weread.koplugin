@@ -507,6 +507,17 @@ function ReadReport:maybe_start(reason)
     return self:start(reason), title, source
 end
 
+function ReadReport:_tracks_active_clock(source)
+    source = source or self.current_book_source
+    if source == "offline_queue" then return false end
+    if self.get_document() ~= nil then return true end
+    local config = self:_config()
+    return source == "manual"
+        and config.mode == "manual"
+        and tostring(config.book_id or "") ~= ""
+        and config.report_on_open == false
+end
+
 function ReadReport:start(reason)
     if self.task then
         return true
@@ -524,12 +535,15 @@ function ReadReport:start(reason)
     self.state = "waiting"
     self.stop_reason = nil
     self.last_skip = nil
-    if self.get_document() ~= nil then
+    if self:_tracks_active_clock(source) then
         -- Some KOReader builds miss NetworkConnected. A fresh positive active
         -- connectivity check before a new foreground clock is a safe boundary:
         -- no closed/sleep time exists to preserve for the old offline span.
-        if self.network_offline and self.is_online() == true then
+        if self.is_online() == true then
             self.network_offline = nil
+            self.observed_offline = nil
+        else
+            self.observed_offline = true
         end
         self.last_accounted_at = self.active_now()
         self.clock_account_key = self:_account_key()
@@ -635,7 +649,7 @@ function ReadReport:on_account_ready()
     self.account_transition = nil
     self.clock_account_key = self:_account_key()
     self.clock_account_bound = true
-    self.last_accounted_at = self.get_document() and self.active_now() or nil
+    self.last_accounted_at = self:_tracks_active_clock() and self.active_now() or nil
     return self:maybe_start("account_changed")
 end
 
@@ -643,21 +657,23 @@ function ReadReport:on_network_disconnected()
     if self.network_offline then return false end
     self:_capture_active_time(nil, { force_offline = true })
     self.network_offline = true
+    self.observed_offline = true
     return true
 end
 
 function ReadReport:on_network_restored()
-    if not self.network_offline then return false end
+    if not self.network_offline and not self.observed_offline then return false end
     -- The whole observed disconnected span belongs to the durable replay
     -- queue even though connectivity is already back at this callback.
     self:_capture_active_time(nil, { force_offline = true })
     self.network_offline = nil
+    self.observed_offline = nil
     return true
 end
 
 function ReadReport:on_resume()
     self.suspended = false
-    self.last_accounted_at = self.get_document() and self.active_now() or nil
+    self.last_accounted_at = self:_tracks_active_clock() and self.active_now() or nil
     self.clock_account_key = self:_account_key()
     self.clock_account_bound = true
     return self:maybe_start("resume")
@@ -691,8 +707,8 @@ end
 
 function ReadReport:_capture_active_time(position, options)
     options = options or {}
-    if self.suspended or self.current_book_source == "offline_queue"
-        or self.get_document() == nil or not self.last_accounted_at then
+    if self.suspended or not self:_tracks_active_clock()
+        or not self.last_accounted_at then
         return 0
     end
     local now = self.active_now()
@@ -722,9 +738,11 @@ function ReadReport:_capture_active_time(position, options)
     -- can still be reconciled to the day on which reading actually occurred.
     local captured_at = math.floor(self.now()) - elapsed
     local positively_online = self.is_online() == true
+    local was_offline = self.network_offline == true
+        or self.observed_offline == true
     local durable_boundary = options.force_offline == true
         or options.handoff_due == true
-        or self.network_offline == true
+        or was_offline
         or not positively_online
     if self.current_book_id then
         if durable_boundary and type(self.capture_position_provider) == "function" then
@@ -742,8 +760,8 @@ function ReadReport:_capture_active_time(position, options)
         local queued, first_id
         local modern_offline = false
         local missed_restore = not options.force_offline
-            and self.network_offline and positively_online
-        local connected = not options.force_offline and not self.network_offline
+            and was_offline and positively_online
+        local connected = not options.force_offline and not was_offline
             and positively_online
         if connected and type(self.library_db.stageOnlineReadTime) == "function" then
             queued, first_id = self.library_db:stageOnlineReadTime(
@@ -774,11 +792,14 @@ function ReadReport:_capture_active_time(position, options)
         -- The foreground tick may have discovered a reconnect while capturing
         -- the last offline span. Only a live reservation may skip the queue.
         if connected and not options.handoff_due then live_id = first_id end
-        if missed_restore then
+        if not positively_online then
+            self.observed_offline = true
+        elseif missed_restore then
             -- This capture closes the observed offline span into durable replay.
             -- Later captures resume the healthy online-tail path even though the
             -- platform omitted NetworkConnected.
             self.network_offline = nil
+            self.observed_offline = nil
         end
         if (not connected and (first_id or not modern_offline))
             or (options.handoff_due == true and first_id) then
@@ -850,7 +871,7 @@ function ReadReport:_schedule_replay(generation, delay)
         end)
         if not ok then
             outcome = { accepted = false, error = tostring(outcome),
-                error_kind = "task", write_attempted = false }
+                error_kind = "task" }
         end
         self:_apply_queued_outcome(queued, outcome)
     end
@@ -1011,6 +1032,7 @@ function ReadReport:_precheck(replay_only)
             local handoff = lease_or_reason == "offline"
                 or lease_or_reason == "authentication_required"
                 or lease_or_reason == "rate_limited"
+                or lease_or_reason == "progress_conflict"
             if fresh_online and handoff
                 and type(self.library_db.releaseLiveReadTime) == "function"
                 and self.library_db:releaseLiveReadTime(fresh_id) then
@@ -1898,21 +1920,35 @@ function ReadReport:upload_position(book_id, position, elapsed_seconds)
     local allowed, lease_or_reason = self:_acquire_network_gate(
         "progress", book_id)
     if not allowed then
-        return false, { error = tostring(lease_or_reason), error_kind = "busy" }
+        local reason = tostring(lease_or_reason or "gate_denied")
+        local error_kind = (reason == "writer_busy" or reason == "read_report_busy"
+            or reason == "probe_needed" or reason == "progress_pending")
+            and "busy" or reason
+        return false, { error = reason, error_kind = error_kind }
     end
-    local outcome = self:_run_pipeline(tostring(book_id), {
-        allow_renewal = self:_renewal_allowed(),
-        position = position,
-        elapsed_seconds = elapsed_seconds or 0,
-    })
+    local ok, outcome = pcall(function()
+        return self:_run_pipeline(tostring(book_id), {
+            allow_renewal = self:_renewal_allowed(),
+            position = position,
+            elapsed_seconds = elapsed_seconds or 0,
+        })
+    end)
+    if not ok then
+        outcome = {
+            accepted = false,
+            error = tostring(outcome),
+            error_kind = "task",
+            error_prefix = "progress upload failed:",
+        }
+    end
     if outcome.renew_attempted then
         self.last_renew_attempt = self.now()
     end
     if type(outcome.book) == "table" then
-        local ok, err = pcall(function()
+        local persist_ok, err = pcall(function()
             self:_persist_context(tostring(book_id), outcome.book)
         end)
-        if not ok then
+        if not persist_ok then
             log("warn", "persist progress upload context failed:", tostring(err))
         end
     end

@@ -403,4 +403,61 @@ report.scheduler = original_scheduler
 settings.flush = original_flush
 settings.update_auth = original_update_auth
 
+-- Fix #7B: upload_position releases its gate lease even if _run_pipeline throws,
+-- and preserves non-busy gate denial kinds instead of folding them into "busy".
+do
+    local lease_released = 0
+    local gate_denial
+    local saved_gate = report.gate
+    local saved_pipeline = report._run_pipeline
+    report.subprocess = false
+    report.job = nil
+    report.network_lease = nil
+    report.gate = function()
+        if gate_denial then return false, gate_denial end
+        return true, function() lease_released = lease_released + 1 end
+    end
+    gate_denial = "offline"
+    local up_ok, up_err = report:upload_position("queued-book", { percent = 10 }, 0)
+    assert(not up_ok and up_err.error_kind == "offline",
+        "offline upload_position gate denial was misclassified as " .. tostring(up_err.error_kind))
+    gate_denial = "rate_limited"
+    up_ok, up_err = report:upload_position("queued-book", { percent = 10 }, 0)
+    assert(not up_ok and up_err.error_kind == "rate_limited",
+        "rate_limited upload_position gate denial was misclassified as " .. tostring(up_err.error_kind))
+    gate_denial = "probe_needed"
+    up_ok, up_err = report:upload_position("queued-book", { percent = 10 }, 0)
+    assert(not up_ok and up_err.error_kind == "busy",
+        "probe_needed upload_position gate denial should defer as busy")
+    gate_denial = nil
+    report._run_pipeline = function() error("unexpected pipeline crash") end
+    up_ok, up_err = report:upload_position("queued-book", { percent = 10 }, 0)
+    assert(not up_ok and up_err.error_kind == "task"
+        and report.network_lease == nil and lease_released == 1,
+        "upload_position leaked its network gate lease on pipeline error")
+
+    -- Fix #7C: _schedule_replay inline fallback quarantines unexpected pipeline
+    -- errors instead of marking write_attempted=false and re-queuing blindly.
+    quarantined = nil
+    released = nil
+    report.task = function() end
+    report.replay_task = nil
+    report.next_replay_at = 0
+    local inline_replay_cb
+    report.scheduler = {
+        scheduleIn = function(_self, _delay, fn) inline_replay_cb = fn end,
+        unschedule = function() end,
+    }
+    assert(report:_schedule_replay(report.generation, 0) and inline_replay_cb)
+    inline_replay_cb()
+    assert(quarantined and quarantined[1] == queued.id and released == nil,
+        "inline replay fallback re-queued an unexpected error instead of quarantining it")
+
+    report.task = nil
+    report.replay_task = nil
+    report.gate = saved_gate
+    report._run_pipeline = saved_pipeline
+    report.scheduler = original_scheduler
+end
+
 print("read_report_offline_spec: offline capture, reconnect replay, ack and ambiguity quarantine passed")

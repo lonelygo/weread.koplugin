@@ -895,17 +895,14 @@ local function write_annotation(client, path, payload, context, id_field)
         }
     end)
     if not ok or not code or code >= 500 or code == 408 then return nil, "unknown" end
+    if code == 401 or code == 403 then return nil, "authentication_required" end
+    if code == 429 then return nil, "service_busy" end
     if code < 200 or code >= 300 then return nil, "rejected" end
     local decoded, result = pcall(client.json_decode, client, body)
     if not decoded or type(result) ~= "table" then return nil, "unknown" end
-    for _, node in ipairs({ result, result.data }) do
-        if type(node) ~= "table" then break end
-        local err = node.errCode or node.errcode
-        if (err ~= nil and tonumber(err) ~= 0)
-                or (node.succ ~= nil and node.succ ~= true and tonumber(node.succ) ~= 1) then
-            return nil, "rejected"
-        end
-    end
+    local err_kind = RemoteProgress.response_error(result)
+    if err_kind == "authentication" then return nil, "authentication_required" end
+    if err_kind then return nil, "rejected" end
     local data = type(result.data) == "table" and result.data or result
     if id_field then
         local id = data[id_field]

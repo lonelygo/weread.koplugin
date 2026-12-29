@@ -342,4 +342,172 @@ do
         "an accepted old upload cleared a newer snapshot")
 end
 
+-- Fix #1A: Uploading Book B in the background must not clear dirty/verified on open Book A.
+do
+    local service, values, _, sent, _, drain = coordinator_fixture({
+        a = { book_id = "a" },
+        b = {
+            book_id = "b",
+            pending_upload_position = {
+                book_id = "b", chapter_uid = 1, percent = 60, captured_at = 1,
+            },
+            pending_upload_account = "100",
+            last_confirmed_account = "100",
+            last_confirmed_position = { chapter_uid = 1, percent = 20 },
+            last_confirmed_remote_position = { chapter_uid = 1, percent = 20 },
+        },
+    }, {
+        b = { chapter_uid = 1, percent = 20 },
+    }, {
+        detect_book = function() return "a" end,
+        get_document = function() return { file = "/books/a.epub" } end,
+    })
+    service.current_book_id = "a"
+    service.local_position = { book_id = "a", chapter_uid = 1, percent = 35 }
+    service.dirty = true
+    service.verified = false
+    service.state = "unverified"
+    assert(service:reconcile_pending(), "background reconcile for book b did not start")
+    drain()
+    assert(#sent == 1 and sent[1].book_id == "b", "book b did not upload")
+    assert(values.books.b.pending_upload_position == nil, "book b pending not cleared")
+    assert(service.dirty == true, "uploading book b cleared dirty flag of open book a")
+    assert(service.verified == false and service.state == "unverified",
+        "uploading book b corrupted open book a verification state")
+end
+
+-- Fix #1B: Reconciling the currently open book (via upload or aligned match) marks it verified.
+do
+    local current_pos = { book_id = "a", chapter_uid = 1, percent = 45 }
+    local service, values, _, sent, _, drain = coordinator_fixture({
+        a = {
+            book_id = "a",
+            pending_upload_position = {
+                book_id = "a", chapter_uid = 1, percent = 45, captured_at = 1,
+            },
+            pending_upload_account = "100",
+            last_confirmed_account = "100",
+            last_confirmed_position = { chapter_uid = 1, percent = 20 },
+            last_confirmed_remote_position = { chapter_uid = 1, percent = 20 },
+        },
+    }, {
+        a = { chapter_uid = 1, percent = 20 },
+    }, {
+        detect_book = function() return "a" end,
+        get_document = function() return { file = "/books/a.epub" } end,
+    })
+    service.current_book_id = "a"
+    service.local_position = current_pos
+    service.dirty = true
+    service.verified = false
+    service.capture_local = function() return current_pos end
+    assert(service:reconcile_pending())
+    drain()
+    assert(#sent == 1 and values.books.a.pending_upload_position == nil)
+    assert(service.verified == true and service.dirty == false,
+        "reconciled upload did not verify the currently open book")
+    local report_pos, report_err = service:position_for_report("a")
+    assert(report_pos and report_pos.percent == 45 and report_err == nil,
+        "position_for_report stayed unverified after reconnect upload")
+
+    -- Aligned match on open book also verifies it.
+    values.books.a.pending_upload_position = {
+        book_id = "a", chapter_uid = 1, percent = 45, captured_at = 2,
+    }
+    values.books.a.pending_upload_account = "100"
+    service.verified = false
+    service.dirty = true
+    service._fetch_remote = function() return { chapter_uid = 1, percent = 45 } end
+    assert(service:reconcile_pending())
+    drain()
+    assert(service.verified == true and service.dirty == false,
+        "aligned reconnect match did not verify the currently open book")
+end
+
+-- Fix #2: Failing use_remote() (offline or jump_failed) must release awaiting_choice_book_id.
+do
+    local notices = {}
+    local is_online = true
+    local service, values, choices = coordinator_fixture({
+        a = {
+            book_id = "a",
+            pending_upload_position = {
+                book_id = "a", chapter_uid = 1, percent = 20, captured_at = 1,
+            },
+            pending_upload_account = "100",
+        },
+    }, {
+        a = { chapter_uid = 1, percent = 50 },
+    }, {
+        detect_book = function() return "a" end,
+        get_document = function() return { file = "/books/a.epub" } end,
+    })
+    service.is_online = function() return is_online end
+    service.notify = function(code) notices[#notices + 1] = code end
+    service:reconcile_pending()
+    assert(#choices == 1 and service:awaiting_choice("a"))
+
+    is_online = false
+    assert(choices[1].use_remote() == false, "offline use_remote should return false")
+    assert(not service:awaiting_choice("a") and not service:awaiting_choice(),
+        "offline use_remote leaked awaiting_choice_book_id")
+    assert(notices[#notices] == "offline", "offline use_remote did not notify")
+
+    -- Now online, but jump fails on open book.
+    is_online = true
+    service.capture_local = function()
+        return { book_id = "a", chapter_uid = 1, percent = 20 }, nil, {
+            book_id = "a", book = values.books.a, chapters = { { chapterUid = 1 } },
+            is_full_book = true, path = "/books/a.epub",
+        }
+    end
+    service._apply_remote = function() return false, "jump_failed" end
+    service:reconcile_pending(nil, { manual = true })
+    assert(#choices == 2 and service:awaiting_choice("a"))
+    assert(choices[2].use_remote() == false, "failed jump use_remote should return false")
+    assert(not service:awaiting_choice("a") and not service:awaiting_choice(),
+        "failed jump use_remote leaked awaiting_choice_book_id")
+    assert(notices[#notices] == "jump_failed", "failed jump did not notify")
+end
+
+-- Fix #3A: Two previously deferred conflicts both reopen across resume_conflicts.
+do
+    local service, values, choices, _, _, drain = coordinator_fixture({
+        a = {
+            book_id = "a",
+            pending_upload_position = {
+                book_id = "a", chapter_uid = 1, percent = 10, captured_at = 1,
+            },
+            pending_upload_account = "100",
+            pending_upload_blocked = true,
+            pending_upload_prompted = true,
+        },
+        b = {
+            book_id = "b",
+            pending_upload_position = {
+                book_id = "b", chapter_uid = 1, percent = 20, captured_at = 2,
+            },
+            pending_upload_account = "100",
+            pending_upload_blocked = true,
+            pending_upload_prompted = true,
+        },
+    }, {
+        a = { chapter_uid = 1, percent = 40 },
+        b = { chapter_uid = 1, percent = 50 },
+    })
+    service:reconcile_pending(nil, { manual = true })
+    drain()
+    assert(#choices == 1 and choices[1].book_id == "a" and service:awaiting_choice("a"),
+        "manual sync did not open first deferred conflict")
+    assert(choices[1].use_remote(), "first deferred conflict resolution failed")
+    drain()
+    assert(#choices == 2 and choices[2].book_id == "b" and service:awaiting_choice("b"),
+        "resume_conflicts failed to reopen the second deferred conflict")
+    assert(choices[2].use_remote(), "second deferred conflict resolution failed")
+    drain()
+    assert(values.books.a.pending_upload_position == nil
+        and values.books.b.pending_upload_position == nil,
+        "both deferred conflicts should be cleared")
+end
+
 print("progress_offline_retry_spec: offline persistence, account isolation and reconnect upload passed")

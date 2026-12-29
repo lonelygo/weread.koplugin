@@ -557,11 +557,21 @@ function ProgressSync:capture_local()
 end
 
 function ProgressSync:_mark_verified(book_id, reason, local_position, remote)
+    local jumping_to_remote = reason == "remote_selected"
+        or reason == "remote_chapter_applied"
+    local live_moved = not jumping_to_remote
+        and tostring(self.current_book_id or "") == tostring(book_id)
+        and type(self.local_position) == "table"
+        and not positions_match(self.local_position, local_position)
     self.current_book_id = tostring(book_id)
     self.verified = true
     self.verified_at = self.now()
     self.verified_reason = reason
-    self.local_position = copy(local_position)
+    if not live_moved then
+        self.local_position = copy(local_position)
+    else
+        self.dirty = true
+    end
     self.remote_position = copy(remote)
     self.state = "verified"
     self:_persist(book_id, {
@@ -579,6 +589,23 @@ function ProgressSync:_mark_verified(book_id, reason, local_position, remote)
         "reason=", tostring(reason),
         "local=", tostring(local_position and local_position.percent or "-"),
         "remote=", tostring(remote and remote.percent or "-"))
+end
+
+function ProgressSync:_mark_reconciled_current(book_id, position, remote, reason)
+    if tostring(self.current_book_id or "") == tostring(book_id) then
+        self.verified = true
+        self.verified_at = self.now()
+        self.verified_reason = reason
+        self.remote_position = copy(remote)
+        self.state = "verified"
+        if not self.local_position
+            or positions_match(self.local_position, position) then
+            self.dirty = false
+        end
+        self:_clear_offline_movement(book_id, position)
+    elseif not self.current_book_id then
+        self.state = "verified"
+    end
 end
 
 function ProgressSync:_clear_verified(reason)
@@ -688,20 +715,26 @@ function ProgressSync:_upload_snapshot(position, reason, show_result, options)
         if not operation_current(token) then return end
         if type(options.done) == "function" then options.done(result) end
     end
+    local function set_state(value)
+        if tostring(self.current_book_id or "") == tostring(book_id)
+            or not self.current_book_id then
+            self.state = value
+        end
+    end
     if self.uploading then
         self:request_sync("upload_busy")
         finish({ status = "deferred", book_id = book_id, reason = "busy" })
         return false
     end
     if not self.is_online() then
-        self.state = "offline"
+        set_state("offline")
         if show_result then self.notify("offline", {}) end
         finish({ status = "deferred", book_id = book_id, reason = "offline" })
         return false
     end
     local fresh_snapshot = self.request_sync_callback and not options.confirmed_local
     if (fresh_snapshot or not self.verified) and reason ~= "network_restored" then
-        self.state = "pending_reconcile"
+        set_state("pending_reconcile")
         self:request_sync("snapshot_saved")
         finish({ status = "deferred", book_id = book_id,
             reason = "needs_reconcile" })
@@ -710,7 +743,7 @@ function ProgressSync:_upload_snapshot(position, reason, show_result, options)
     self.upload_token = (self.upload_token or 0) + 1
     local upload_token = self.upload_token
     self.uploading = true
-    self.state = "uploading"
+    set_state("uploading")
     local attempt
     attempt = function()
         if not operation_current(upload_token) then return end
@@ -730,7 +763,7 @@ function ProgressSync:_upload_snapshot(position, reason, show_result, options)
         if ok and not accepted and type(outcome) == "table"
             and outcome.error_kind == "busy" then
             self.uploading = false
-            self.state = "pending_reconcile"
+            set_state("pending_reconcile")
             finish({ status = "deferred", book_id = book_id, reason = "busy" },
                 upload_token)
             self:request_sync("progress_endpoint_busy", {
@@ -747,16 +780,18 @@ function ProgressSync:_upload_snapshot(position, reason, show_result, options)
                 last_confirmed_position = position,
                 last_confirmed_remote_position = position,
                 last_confirmed_account = self:_account_id(),
+                verified_at = self.now(),
+                verified_source = "upload_accepted",
                 last_upload_at = self.now(),
                 last_sync_error = false,
             })
             if cleared then
-                self.state = "verified"
-                self.dirty = false
+                self:_mark_reconciled_current(
+                    book_id, position, position, "upload_accepted")
                 self.last_uploaded_position = copy(position)
                 self:_note_sync_ack()
             else
-                self.state = "pending_reconcile"
+                set_state("pending_reconcile")
             end
             log("info", "upload accepted:",
                 "book=", book_id,
@@ -772,7 +807,7 @@ function ProgressSync:_upload_snapshot(position, reason, show_result, options)
         end
         local error_message = ok and type(outcome) == "table"
             and outcome.error or outcome
-        self.state = "error"
+        set_state("error")
         if self:_pending_matches(book_id, identity) then
             self:_persist(book_id, {
                 last_sync_error = tostring(error_message or "upload_failed"),
@@ -799,7 +834,7 @@ function ProgressSync:_upload_snapshot(position, reason, show_result, options)
     end
     if not started and operation_current(upload_token) then
         self.uploading = false
-        self.state = "offline"
+        set_state("offline")
         finish({ status = "deferred", book_id = book_id,
             reason = "online_task_unavailable" }, upload_token)
         self:request_sync("upload_start_failed", {
@@ -830,7 +865,12 @@ end
 function ProgressSync:_resolve(local_position, remote, context, options)
     options = options or {}
     local progress_state = BookStore.getReading(self.settings, context.book_id) or context.book
-    self.local_position = copy(local_position)
+    local live_moved = tostring(self.current_book_id or "") == tostring(context.book_id)
+        and type(self.local_position) == "table"
+        and not positions_match(self.local_position, local_position)
+    if not live_moved then
+        self.local_position = copy(local_position)
+    end
     self.remote_position = copy(remote)
     local comparison = PositionMapper.compare(
         local_position,
@@ -842,7 +882,7 @@ function ProgressSync:_resolve(local_position, remote, context, options)
         or (positions_aligned(local_position, remote, SAME_THRESHOLD_PERCENT)
             and remote.conflict ~= true)
     if aligned then
-        self.dirty = false
+        if not live_moved then self.dirty = false end
         self:_mark_verified(
             context.book_id,
             "positions_match",
@@ -856,7 +896,7 @@ function ProgressSync:_resolve(local_position, remote, context, options)
     end
 
     if self:_matches_confirmed_pair(progress_state, local_position, remote) then
-        self.dirty = false
+        if not live_moved then self.dirty = false end
         self:_mark_verified(
             context.book_id,
             "confirmed_pair_unchanged",
@@ -1110,9 +1150,22 @@ end
 
 function ProgressSync:cancel_pending_jump(reason)
     if not self.pending_jump then return false end
+    local book_id = self.pending_jump.book_id
     self.pending_jump = nil
     self.dirty = false
     self.state = "unverified"
+    if book_id then
+        local state = BookStore.getReading(self.settings, book_id)
+        if type(state) == "table"
+            and tostring(state.pending_remote_account or "") == self:_account_id()
+            and type(state.pending_remote_position) == "table" then
+            self:_persist(book_id, {
+                pending_remote_position = false,
+                pending_remote_account = false,
+                pending_remote_selected_at = false,
+            })
+        end
+    end
     self:_clear_verified(tostring(reason or "pending_jump_cancelled"))
     return true
 end
@@ -1249,6 +1302,7 @@ function ProgressSync:on_close_document()
         self:_persist(position.book_id, { last_local_position = position })
     end
     self.generation = self.generation + 1
+    self.awaiting_choice_book_id = nil
     self.current_book_id = nil
     self.verified = false
     self.local_position = nil
@@ -1312,8 +1366,10 @@ function ProgressSync:_pending_candidates(options)
             if book.pending_upload_blocked == true then
                 summary.conflicts = summary.conflicts + 1
             end
+            local reopen_conflicts = not self.awaiting_choice_book_id
+                and (options.manual or options.resume_conflicts)
             local unshown = not self.awaiting_choice_book_id and book.pending_upload_prompted ~= true
-            if (book.pending_upload_blocked ~= true or options.manual or unshown)
+            if (book.pending_upload_blocked ~= true or reopen_conflicts or unshown)
                 and (options.retry_now or (tonumber(book.pending_upload_retry_after) or 0) <= self.now()) then
                 local candidate = {
                     book_id = tostring(book_id),
@@ -1350,6 +1406,17 @@ function ProgressSync:has_pending_for_book(book_id)
     book_id = tostring(book_id or "")
     if book_id == "" then return false end
     return next(BookStore.pendingProgress(self.settings, book_id)) ~= nil
+end
+
+function ProgressSync:has_blocked_pending_for_book(book_id)
+    book_id = tostring(book_id or "")
+    if book_id == "" then return false end
+    for _key, state in pairs(BookStore.pendingProgress(self.settings, book_id)) do
+        if type(state) == "table" and state.pending_upload_blocked == true then
+            return true
+        end
+    end
+    return false
 end
 
 function ProgressSync:can_write_progress()
@@ -1443,15 +1510,18 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
     self.state = "conflict"
 
     local resolved = false
+    local function release_choice()
+        if self.awaiting_choice_book_id == candidate.book_id then
+            self.awaiting_choice_book_id = nil
+        end
+    end
     local function current()
         return not resolved
             and self:_pending_matches(candidate.book_id, candidate.identity)
     end
     local function continue_sync(reason, resume_conflicts)
         resolved = true
-        if self.awaiting_choice_book_id == candidate.book_id then
-            self.awaiting_choice_book_id = nil
-        end
+        release_choice()
         self:request_sync(reason, {
             resume_conflicts = resume_conflicts == true,
         })
@@ -1464,7 +1534,10 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         source_conflict = remote.conflict == true,
         relation = relation,
         keep_local = function()
-            if not current() then return false end
+            if not current() then
+                release_choice()
+                return false
+            end
             self:_persist(candidate.book_id, {
                 pending_upload_blocked = false,
                 pending_upload_remote = false,
@@ -1474,11 +1547,12 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
                 last_sync_error = false,
             })
             resolved = true
-            if self.awaiting_choice_book_id == candidate.book_id then
-                self.awaiting_choice_book_id = nil
-            end
+            release_choice()
             if tostring(self.detect_book() or "") == candidate.book_id then
-                self.dirty = not PositionMapper.same_position(
+                local live_moved = tostring(self.current_book_id or "") == candidate.book_id
+                    and type(self.local_position) == "table"
+                    and not positions_match(self.local_position, candidate.position)
+                self.dirty = live_moved or not PositionMapper.same_position(
                     candidate.position, remote)
                 self:_mark_verified(
                     candidate.book_id,
@@ -1499,8 +1573,13 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
             return true
         end,
         use_remote = function()
-            if not current() then return false end
+            if not current() then
+                release_choice()
+                return false
+            end
+            release_choice()
             if not self.is_online() then
+                self.notify("offline", {})
                 self:request_sync("remote_choice_offline", {
                     delay = RECONCILE_RETRY_SECONDS,
                 })
@@ -1510,7 +1589,13 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
             local applied_to_open_book = false
             if current_book_id == candidate.book_id and self.get_document() then
                 local _, _, open_context = self:capture_local()
-                if not open_context then return false end
+                if not open_context then
+                    self.notify("local_unavailable", {
+                        error = "document_unavailable",
+                    })
+                    self:request_sync("remote_choice_failed")
+                    return false
+                end
                 local ok, apply_reason = self:_apply_remote(remote, open_context, {
                     manual = true,
                 })
@@ -1518,6 +1603,10 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
                     self:_persist(candidate.book_id, {
                         last_sync_error = tostring(apply_reason or "jump_failed"),
                     })
+                    self.notify("jump_failed", {
+                        error = tostring(apply_reason or "jump_failed"),
+                    })
+                    self:request_sync("remote_choice_failed")
                     return false
                 end
                 applied_to_open_book = self.pending_jump == nil
@@ -1543,13 +1632,19 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
                 candidate.identity,
                 remote_patch
             )
-            if not cleared then return false end
+            if not cleared then
+                self:request_sync("remote_choice_stale")
+                return false
+            end
             self:_note_sync_ack()
             continue_sync("remote_choice_finished", true)
             return true
         end,
         later = function()
-            if not current() then return false end
+            if not current() then
+                release_choice()
+                return false
+            end
             continue_sync("conflict_deferred", false)
             return true
         end,
@@ -1607,6 +1702,7 @@ function ProgressSync:reconcile_pending(done, options)
     local candidates, summary = self:_pending_candidates({
         book_id = options.book_id,
         manual = options.manual,
+        resume_conflicts = options.resume_conflicts,
         retry_now = options.retry_now,
     })
     local selected = candidates[1]
@@ -1691,10 +1787,15 @@ function ProgressSync:reconcile_pending(done, options)
                 last_confirmed_position = selected.position,
                 last_confirmed_remote_position = remote,
                 last_confirmed_account = self:_account_id(),
+                verified_at = self.now(),
+                verified_source = "positions_match",
                 last_sync_error = false,
             })
-            if cleared then self:_note_sync_ack() end
-            self.state = "verified"
+            if cleared then
+                self:_mark_reconciled_current(
+                    selected.book_id, selected.position, remote, "positions_match")
+                self:_note_sync_ack()
+            end
             finish({ status = "synced", book_id = selected.book_id })
             self:request_sync("matching_progress_finished")
             return
@@ -1705,10 +1806,16 @@ function ProgressSync:reconcile_pending(done, options)
                 selected.book_id, selected.identity, {
                     last_local_position = selected.position,
                     last_remote_position = remote,
+                    verified_at = self.now(),
+                    verified_source = "confirmed_pair_unchanged",
                     last_sync_error = false,
                 })
-            if cleared then self:_note_sync_ack() end
-            self.state = "verified"
+            if cleared then
+                self:_mark_reconciled_current(
+                    selected.book_id, selected.position, remote,
+                    "confirmed_pair_unchanged")
+                self:_note_sync_ack()
+            end
             finish({ status = "synced", book_id = selected.book_id })
             self:request_sync("confirmed_pair_unchanged")
             return

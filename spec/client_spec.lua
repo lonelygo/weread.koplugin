@@ -74,6 +74,10 @@ package.preload["weread.lib.protocol"] = function()
                 return string.format("%%%02X", ch:byte())
             end)
         end,
+        reader_url = function(book_id, chapter_uid)
+            return "https://weread.qq.com/web/reader/" .. tostring(book_id or "")
+                .. (chapter_uid and ("k" .. tostring(chapter_uid)) or "")
+        end,
         classify_response_error = function(value)
             local code = type(value) == "table"
                 and tonumber(value.errCode or value.errcode) or nil
@@ -576,5 +580,36 @@ for _, case in ipairs({
     local _, status, _, delay = report_client:report_read({})
     expect(status == 429 and delay == case[2], "reading endpoint lost its Retry-After")
 end
+
+-- Annotation write endpoints must distinguish expired auth and rate limiting
+-- from generic business rejections.
+package.preload["mime"] = function()
+    return { b64 = function(v) return tostring(v or "") end }
+end
+local ann_client = setmetatable({
+    json_encode = function() return "{}" end,
+    json_decode = function(_, raw)
+        if raw == "auth-2012" then return { errCode = -2012 } end
+        if raw == "rejected" then return { errCode = -100 } end
+        if raw == "ok" then return { bookmarkId = "bm-99" } end
+        error("bad json")
+    end,
+}, { __index = Client })
+local ann_payload = { bookId = "b", chapterUid = 1, chapterIdx = 1, bookVersion = 1, range = "0-5", markText = "hi" }
+ann_client.request = function() return "{}", 401, {} end
+local bm_id, bm_reason = ann_client:add_bookmark(ann_payload)
+expect(bm_id == nil and bm_reason == "authentication_required", "HTTP 401 bookmark was not classified as auth")
+ann_client.request = function() return "{}", 429, {} end
+bm_id, bm_reason = ann_client:add_bookmark(ann_payload)
+expect(bm_id == nil and bm_reason == "service_busy", "HTTP 429 bookmark was not classified as service_busy")
+ann_client.request = function() return "auth-2012", 200, {} end
+bm_id, bm_reason = ann_client:add_bookmark(ann_payload)
+expect(bm_id == nil and bm_reason == "authentication_required", "-2012 bookmark was not classified as auth")
+ann_client.request = function() return "rejected", 200, {} end
+bm_id, bm_reason = ann_client:add_bookmark(ann_payload)
+expect(bm_id == nil and bm_reason == "rejected", "non-auth errCode bookmark was not classified as rejected")
+ann_client.request = function() return "ok", 200, {} end
+bm_id, bm_reason = ann_client:add_bookmark(ann_payload)
+expect(bm_id == "bm-99" and bm_reason == nil, "valid bookmark response did not return bookmarkId")
 
 print(("client_spec: %d checks"):format(checks))

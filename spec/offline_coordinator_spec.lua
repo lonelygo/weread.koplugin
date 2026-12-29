@@ -999,4 +999,103 @@ do
     finish_book({ accepted = true })
     coordinator:deactivate()
 end
+
+-- Fix #3B: Starting manual sync inside open Book B must still reopen a deferred
+-- conflict on Book A after Book B's pull completes, and clicking Later must stop.
+do
+    local coordinator, s, _, run_step = fixture()
+    local conflict_open = false
+    local deferred_a = true
+    local pulled_b = false
+    local prompted_a = 0
+    s.probe_book = "book_b"
+    coordinator.plugin.progress_sync.has_pending = function(_, options)
+        options = options or {}
+        if options.book_id == "book_b" then
+            return false, { actionable = 0, pending = 0, conflicts = 0 }
+        end
+        local actionable = (deferred_a and not conflict_open
+            and (options.manual or options.resume_conflicts)) and 1 or 0
+        return deferred_a, {
+            actionable = actionable,
+            pending = deferred_a and 1 or 0,
+            conflicts = deferred_a and 1 or 0,
+            book_id = deferred_a and "book_a" or nil,
+        }
+    end
+    coordinator.plugin.progress_sync.awaiting_choice = function(_, book)
+        return conflict_open and (not book or book == "book_a")
+    end
+    coordinator.plugin.progress_sync.reconcile_pending = function(_, done, options)
+        s.positions = s.positions + 1
+        s.options = options
+        if options.book_id == "book_b" and not pulled_b then
+            pulled_b = true
+            done({ status = "pulling", book_id = "book_b" })
+            coordinator:handlesProgressNotice("already_synced")
+            coordinator:request("progress_pull_finished", { book_id = "book_b" })
+            return true
+        end
+        if deferred_a and not conflict_open
+            and (options.manual or options.resume_conflicts) then
+            prompted_a = prompted_a + 1
+            conflict_open = true
+            done({ status = "conflict", book_id = "book_a", choice_required = true })
+            coordinator:request("continue_after_conflict")
+            return true
+        end
+        done({ status = deferred_a and "deferred" or "idle",
+            reason = deferred_a and "conflict_pending" or nil })
+        return false
+    end
+    coordinator:activate()
+    run_step()
+    assert(coordinator:startManual("book_b"))
+    run_step()
+    s.job.on_done({ ok = true, value = true })
+    run_step() -- Pass 1: pulls book_b
+    run_step() -- Pass 2: carries resume_conflicts to reopen deferred book_a
+    assert(prompted_a == 1 and conflict_open,
+        "manual sync inside book_b skipped deferred conflict on book_a")
+    run_step() -- Pass 3 while dialog is open: must not re-prompt or finish manual
+    assert(prompted_a == 1 and table.concat(s.notices, ",") == "started",
+        "coordinator re-prompted or finished manual while conflict dialog was open")
+    -- User clicks Later -> stops re-prompting and finishes with conflict.
+    conflict_open = false
+    local saved_books = {
+        book_a = {
+            book_id = "book_a",
+            pending_upload_account = "alice",
+            pending_upload_position = { book_id = "book_a", percent = 10 },
+            pending_upload_blocked = true,
+        },
+    }
+    local orig_get = coordinator.plugin.settings.get
+    coordinator.plugin.settings.get = function(self_s, key, default)
+        if key == "books" then return saved_books end
+        return orig_get(self_s, key, default)
+    end
+    coordinator.plugin.library_db.offlineStatus = function()
+        return { available = true, pending_seconds = 0, annotations = {}, unknown_seconds = 0 }
+    end
+    status.invalidate(coordinator.plugin.settings)
+    coordinator:request("conflict_deferred", { resume_conflicts = false })
+    run_step()
+    assert(prompted_a == 1, "clicking Later re-prompted the deferred conflict")
+    assert(s.notices[#s.notices] == "conflict",
+        "manual sync did not finish with conflict after Later: " .. tostring(s.notices[#s.notices]))
+    -- Fix #6B: gate distinguishes blocked progress conflicts from transient pending.
+    coordinator.plugin.progress_sync.has_pending_for_book = function(_, book)
+        return book == "book_a"
+    end
+    coordinator.plugin.progress_sync.has_blocked_pending_for_book = function(_, book)
+        return book == "book_a"
+    end
+    local blocked_ok, blocked_reason = coordinator:gate("weread_read_write", {
+        operation = "live_reading_time", book_id = "book_a",
+    })
+    assert(not blocked_ok and blocked_reason == "progress_conflict",
+        "blocked conflict returned " .. tostring(blocked_reason) .. " instead of progress_conflict")
+    coordinator:deactivate()
+end
 print("offline_coordinator_spec: passive checks, replay gates, account and screen transitions passed")

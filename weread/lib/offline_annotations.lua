@@ -505,12 +505,31 @@ local function perform(client, row)
     }
 end
 
+local function unknown_state_for(row, action)
+    if action == "replace_delete" or row.original_state == "replace_delete_pending" then
+        return "replace_delete_unknown"
+    end
+    if action == "delete" or (row.original_state == "delete_pending" and not row.present) then
+        return "delete_unknown"
+    end
+    return "unknown"
+end
+
+local function annotation_error_kind(result, value)
+    if not (result and result.ok) then return "task" end
+    if type(value) ~= "table" or value.accepted == true then return nil end
+    if value.reason == "unknown" then return "transport" end
+    if value.reason == "authentication_required" then return "authentication" end
+    if value.reason == "service_busy" then return "rate_limited" end
+    return "rejected"
+end
+
 function OfflineAnnotations:_finish(row, result)
     self.request = nil
     local outcome = result and result.ok and result.value or nil
     if type(outcome) ~= "table" then
         self.library_db:updateLocalAnnotationWork(row, {
-            sync_state = "unknown",
+            sync_state = unknown_state_for(row, nil),
             last_error = result and result.error or "worker_no_result",
         })
         logger.warn("annotation upload result unknown:", "local_id=", row.local_id)
@@ -551,7 +570,8 @@ function OfflineAnnotations:_finish(row, result)
         })
     else
         local ambiguous = outcome.reason == "unknown"
-        local state = ambiguous and "unknown" or row.sync_state
+        local state = ambiguous and unknown_state_for(row, outcome.action)
+            or row.original_state or row.sync_state
         self.library_db:updateLocalAnnotationWork(row, {
             sync_state = state,
             last_error = outcome.reason or "rejected",
@@ -619,9 +639,7 @@ function OfflineAnnotations:wake(live_book_id)
         self:_release_gate(lease_or_reason, {
             accepted = type(value) == "table" and value.accepted == true,
             write_attempted = true,
-            error_kind = not (result and result.ok) and "task"
-                or (type(value) == "table" and value.reason == "unknown"
-                    and "transport" or nil),
+            error_kind = annotation_error_kind(result, value),
             error = not (result and result.ok) and result.error
                 or (type(value) == "table" and value.reason or nil),
         })

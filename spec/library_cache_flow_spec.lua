@@ -200,6 +200,21 @@ expect(table.concat(jumps, ",") == "chapter-2,chapter-4,chapter-2",
 expect(partial.incremental_reader_file == "/cache/offline.epub",
     "aggregate reload changed the stable reader path")
 
+-- Fix #5: Cloud progress jump to a cached chapter stays inside the incremental
+-- EPUB instead of opening the raw single-chapter cache file directly.
+jumps = {}
+opened_path = nil
+expect(host:openProgressTargetChapter(partial, partial.chapters[4]) == true,
+    "openProgressTargetChapter did not open cached chapter")
+expect(opened_path == nil and table.concat(jumps, ",") == "chapter-4"
+        and partial.active_chapter_uid == "4",
+    "openProgressTargetChapter bypassed incremental chapter activation")
+host.ui.document = nil
+expect(host:openProgressTargetChapter(partial, partial.chapters[2]) == true,
+    "openProgressTargetChapter did not open incremental reader from closed state")
+expect(opened_path == "/cache/offline.epub" and partial.active_chapter_uid == "2",
+    "openProgressTargetChapter opened raw chapter cache instead of incremental EPUB")
+
 partial.full_path = "/cache/full.epub"
 existing_paths[partial.full_path] = true
 host:openBookForReading(partial)

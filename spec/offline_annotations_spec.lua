@@ -344,6 +344,136 @@ coordinator:wake()
 assert(coordinator.retry_task == nil,
     "disabling annotation upload left its retry timer armed")
 active = nil
+upload_enabled = true
+
+-- Fix #4A: Deleting an unknown annotation moves to delete_unknown and stays
+-- quarantined across subsequent snapshots (never flips back to delete_pending).
+-- First keep the synced "gated" row (index 3) and remove only "uncertain" (2) and "wait" (4).
+annotations = { annotations[1], annotations[3] }
+assert(coordinator:capture("book", "/book.epub", annotations, nil))
+assert(coordinator:capture("book", "/book.epub", annotations, nil))
+assert(db:localAnnotationStatus().delete_unknown == 1
+    and db:localAnnotationStatus().delete_pending == nil,
+    "repeated snapshot flipped delete_unknown back to delete_pending")
+assert(db:nextLocalAnnotationWork() == nil,
+    "delete_unknown row became replayable with an empty remote_id")
+
+-- Fix #4B: Highlight-to-thought replacement whose old bookmark removal fails
+-- keeps replace_delete_pending across snapshots without duplicating create.
+local review_creates = 0
+local remove_bm_ok, remove_bm_reason = true, nil
+add_bookmark_result = "bm-orig"
+client.add_private_review = function()
+    review_creates = review_creates + 1
+    return "rev-" .. review_creates, nil
+end
+client.remove_bookmark = function()
+    return remove_bm_ok, remove_bm_reason
+end
+annotations[3] = { id = "replace-case", page = "p20", text = "convert me", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[3] }))
+assert(coordinator:drain())
+finish()
+assert(db:localAnnotationStatus().synced == 2)
+remove_bm_ok, remove_bm_reason = false, "rejected"
+annotations[3].note = "turned into thought"
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[3] }))
+assert(coordinator:drain())
+finish()
+assert(review_creates == 1 and db:localAnnotationStatus().replace_delete_pending == 1,
+    "failed old-bookmark removal did not enter replace_delete_pending")
+assert(coordinator:capture("book", "/book.epub", annotations, nil))
+assert(db:localAnnotationStatus().replace_delete_pending == 1
+    and db:localAnnotationStatus().delete_pending == nil,
+    "snapshot downgraded replace_delete_pending back to delete_pending")
+-- Rejected replace_delete_pending respects 60s backoff.
+local pending_rd = db:claimLocalAnnotationWork("test", "book")
+assert(not pending_rd, "rejected replace_delete_pending ignored 60s backoff")
+-- Ambiguous remove during replace transitions to replace_delete_unknown and stays there.
+remove_bm_ok, remove_bm_reason = false, "unknown"
+annotations[4] = { id = "replace-unknown", page = "p21", text = "unknown del", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[4] }))
+assert(coordinator:drain())
+finish()
+annotations[4].note = "thought 2"
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[4] }))
+assert(coordinator:drain())
+finish()
+assert(db:localAnnotationStatus().replace_delete_unknown == 1,
+    "ambiguous replace removal did not enter replace_delete_unknown")
+assert(coordinator:capture("book", "/book.epub", annotations, nil))
+assert(db:localAnnotationStatus().replace_delete_unknown == 1,
+    "snapshot overwrote replace_delete_unknown")
+-- Ambiguous delete on synced row transitions to delete_unknown (not unknown).
+annotations[5] = { id = "del-unknown", page = "p22", text = "del me", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[5] }))
+assert(coordinator:drain())
+finish()
+table.remove(annotations, 5)
+assert(coordinator:capture("book", "/book.epub", annotations, {}))
+assert(coordinator:drain())
+finish()
+assert(db:localAnnotationStatus().delete_unknown == 2
+    and db:localAnnotationStatus().unknown == nil,
+    "ambiguous delete was stored as unknown instead of delete_unknown")
+remove_bm_ok, remove_bm_reason = true, nil
+
+-- Fix #4C: Inflight edit and inflight delete are preserved cleanly when the
+-- running worker completes instead of dropping edits or leaving cloud orphans.
+annotations[5] = { id = "inflight-edit", page = "p30", text = "edit race", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[5] }))
+assert(coordinator:drain() and active)
+annotations[5].note = "edited while inflight"
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[5] }))
+finish()
+assert(db:localAnnotationStatus().update_pending == 1,
+    "edit made while create was inflight was silently lost as synced")
+assert(coordinator:drain())
+finish()
+assert(db:localAnnotationStatus().update_pending == nil,
+    "follow-up update_pending from inflight edit did not sync")
+
+annotations[6] = { id = "inflight-del", page = "p31", text = "delete race", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[6] }))
+assert(coordinator:drain() and active)
+table.remove(annotations, 6)
+assert(coordinator:capture("book", "/book.epub", annotations, {}))
+finish()
+assert(db:localAnnotationStatus().delete_pending == 1,
+    "deletion made while create was inflight lost the remote delete tombstone")
+assert(coordinator:drain())
+finish()
+assert(db:localAnnotationStatus().delete_pending == nil,
+    "remote cleanup for inflight-deleted highlight did not finish")
+
+-- Fix #4D: Partial capture keeps original unlocated diagnostic error on untouched rows,
+-- and auth/rate-limit annotation errors map to structured gate error_kinds.
+source_ready = false
+annotations[6] = { id = "repair-keep-reason", page = "p40", text = "missing src", drawer = "lighten" }
+local orig_worker_start = worker.start
+worker.start = function() return false, "worker_unavailable" end
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[6] }))
+worker.start = orig_worker_start
+coordinator.source_repair_pending = nil
+coordinator:_cancel_source_retry()
+source_ready = true
+annotations[7] = { id = "other-edit", page = "p41", text = "normal", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[7] }))
+local unlocated = db:listUnlocatedAnnotations()
+local found_missing_source = false
+for _, issue in ipairs(unlocated) do
+    if issue.reason == "missing_source" then found_missing_source = true end
+end
+assert(found_missing_source,
+    "partial capture overwrote missing_source reason on untouched unlocated annotation")
+
+local prev_add_bm = client.add_bookmark
+client.add_bookmark = function() return nil, "authentication_required" end
+assert(coordinator:drain())
+finish()
+assert(gate_releases[#gate_releases].error_kind == "authentication",
+    "annotation authentication failure did not report error_kind=authentication")
+client.add_bookmark = prev_add_bm
 
 os.remove(path)
 os.remove(path .. "-wal")

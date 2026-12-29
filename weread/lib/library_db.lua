@@ -1671,7 +1671,7 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
         stmt = db:prepare([[
             SELECT local_id, kind, payload, upload_payload, present,
                    sync_state, remote_id, remote_kind, created_at,
-                   replacement_id, last_attempt_at, last_error
+                   replacement_id, last_attempt_at, last_error, updated_at
               FROM local_annotation_outbox
              WHERE book_id=? AND document_path=?
         ]])
@@ -1689,6 +1689,7 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 replacement_id = tostring(row[10] or ""),
                 last_attempt_at = tonumber(row[11]) or 0,
                 last_error = tostring(row[12] or ""),
+                updated_at = tonumber(row[13]) or 0,
             }
             row = stmt:step()
         end
@@ -1760,12 +1761,20 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 state = changed and "local_only" or "local_existing"
             end
 
-            if previous and state ~= "local_bookmark" then
+            local semantic_changed = previous ~= nil
+                and canonical(annotation_semantic(previous_annotation))
+                    ~= canonical(annotation_semantic(annotation))
+            -- Keep inflight claims intact (reconciled on worker completion via
+            -- updated_at) and never downgrade replace_delete_* back to
+            -- delete_pending just because remote_kind still reflects the old item.
+            local preserve_state = state == "inflight"
+                or state == "replace_delete_pending"
+                or state == "replace_delete_unknown"
+            if previous and state ~= "local_bookmark" and not preserve_state then
                 if remote_id ~= "" and remote_kind ~= ""
                     and remote_kind ~= annotation.kind then
                     state = "delete_pending"
-                elseif canonical(annotation_semantic(decode(previous.payload)))
-                    ~= canonical(annotation_semantic(annotation)) then
+                elseif semantic_changed then
                     if state == "local_existing" and changed then
                         state = "local_only"
                     elseif state == "synced" then
@@ -1777,19 +1786,48 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                     state = remote_id ~= "" and "synced" or "local_only"
                 end
             end
-            if upload_payload == "" and state == "local_only" then
+            if upload_payload ~= "" then
+                last_error = ""
+            elseif last_error == nil and previous and state ~= "local_bookmark"
+                and previous.last_error ~= "" then
+                last_error = previous.last_error
+            end
+            if upload_payload == "" and previous_upload == ""
+                and (state == "local_only" or state == "update_pending") then
                 last_error = last_error or "position_pending"
+            end
+            local row_updated_at = now
+            if previous and previous.sync_state == "inflight" then
+                if semantic_changed or previous.kind ~= annotation.kind then
+                    row_updated_at = math.max(now, previous.updated_at + 1)
+                else
+                    row_updated_at = previous.updated_at
+                end
+            elseif previous and not semantic_changed
+                and state == previous.sync_state
+                and upload_payload == "" and previous.present then
+                row_updated_at = previous.updated_at
             end
             upsert:reset():bind(
                 local_id, book_id, document_path, annotation.kind,
                 item_payload, upload_payload, state, remote_id, remote_kind,
-                previous and previous.created_at or now, now,
+                previous and previous.created_at or now, row_updated_at,
                 tostring(last_error or "")
             ):step()
             seen[local_id] = true
         end
         close_statement(upsert)
 
+        local mark_inflight_absent = db:prepare([[
+            UPDATE local_annotation_outbox
+               SET present=0, updated_at=?
+             WHERE local_id=?
+        ]])
+        local keep_absent_state = db:prepare([[
+            UPDATE local_annotation_outbox
+               SET present=0
+             WHERE local_id=? AND present<>0
+        ]])
         local update_missing = db:prepare([[
             UPDATE local_annotation_outbox
                SET present=0, sync_state=?, updated_at=?, last_attempt_at=0
@@ -1800,17 +1838,26 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
         ]])
         for local_id, previous in pairs(existing) do
             if not seen[local_id] then
-                if previous.remote_id == ""
-                    and previous.sync_state ~= "unknown"
-                    and previous.sync_state ~= "delete_unknown" then
+                local prev_state = previous.sync_state
+                if prev_state == "inflight" then
+                    mark_inflight_absent:reset():bind(
+                        math.max(now, previous.updated_at + 1), local_id):step()
+                elseif prev_state == "delete_unknown"
+                    or prev_state == "replace_delete_unknown"
+                    or prev_state == "replace_delete_pending"
+                    or (prev_state == "delete_pending" and not previous.present) then
+                    keep_absent_state:reset():bind(local_id):step()
+                elseif prev_state == "unknown" then
+                    update_missing:reset():bind("delete_unknown", now, local_id):step()
+                elseif previous.remote_id == "" then
                     delete_local:reset():bind(local_id):step()
                 else
-                    local state = previous.sync_state == "unknown"
-                        and "delete_unknown" or "delete_pending"
-                    update_missing:reset():bind(state, now, local_id):step()
+                    update_missing:reset():bind("delete_pending", now, local_id):step()
                 end
             end
         end
+        close_statement(mark_inflight_absent)
+        close_statement(keep_absent_state)
         close_statement(update_missing)
         close_statement(delete_local)
         db:exec("COMMIT")
@@ -2014,7 +2061,42 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
         if replacement_id == nil then replacement_id = current.replacement_id end
         local present = patch.present
         if present == nil then present = current.present end
-        if patch.delete == true then
+        local should_delete = patch.delete == true
+        local attempt_at = tonumber(patch.last_attempt_at) or os.time()
+        if claim then
+            if should_delete and present then
+                -- Re-appeared locally while its remote deletion was inflight.
+                should_delete = false
+                state = "local_only"
+                remote_id = ""
+                remote_kind = ""
+                replacement_id = ""
+                attempt_at = 0
+            elseif not should_delete and not present then
+                -- Deleted locally while the worker request was inflight.
+                if state == "synced" then
+                    if remote_id ~= "" then
+                        state = "delete_pending"
+                        attempt_at = 0
+                    else
+                        should_delete = true
+                    end
+                elseif state == "unknown" then
+                    state = "delete_unknown"
+                elseif state == "local_only" and remote_id == "" then
+                    should_delete = true
+                elseif state == "update_pending" and remote_id ~= "" then
+                    state = "delete_pending"
+                    attempt_at = 0
+                end
+            elseif not should_delete and present and state == "synced"
+                and current.updated_at > (claim.updated_at or 0) then
+                -- Edited locally while the previous upload was inflight.
+                state = "update_pending"
+                attempt_at = 0
+            end
+        end
+        if should_delete then
             if claim then
                 write_stmt = db:prepare([[
                     DELETE FROM local_annotation_outbox
@@ -2048,7 +2130,7 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
                     tostring(state), tostring(remote_id or ""),
                     tostring(remote_kind or ""),
                     tostring(replacement_id or ""),
-                    tonumber(patch.last_attempt_at) or os.time(),
+                    attempt_at,
                     tostring(patch.last_error or ""), current.local_id,
                     claim.claim_token
                 ):step()
@@ -2058,7 +2140,7 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
                     tostring(state), tostring(remote_id or ""),
                     tostring(remote_kind or ""),
                     tostring(replacement_id or ""),
-                    tonumber(patch.last_attempt_at) or os.time(),
+                    attempt_at,
                     tostring(patch.last_error or ""), current.local_id
                 ):step()
             end

@@ -173,7 +173,7 @@ function Sync:startManual(book_id)
     end
     if self.paused then return false end
     if self:_manualAttempt() then return true end
-    manual = { account = account, data_dir = db.data_dir }
+    manual = { account = account, data_dir = db.data_dir, reopen_conflicts = true }
     if db.readTimeReceipts then
         manual.start_seconds = db:readTimeReceipts().seconds
     end
@@ -331,6 +331,9 @@ function Sync:request(reason, context)
         self.probe_failed = self.plugin.library_db:accountKey()
     end
     if reason == "remote_choice_finished" and self:_manualAttempt() then manual.matched = true end
+    if reason == "conflict_deferred" and self:_manualAttempt() then
+        manual.reopen_conflicts = false
+    end
     if reason == "manual_sync" then
         self.plugin.progress_sync:capture_for_reconnect()
     end
@@ -422,6 +425,17 @@ function Sync:_run()
     local with_time = settings:get("read_report", {}).enabled == true
     local with_annotations = settings:get("sync", {}).upload_annotations ~= false
     local explicit = self.explicit or {}
+    local carry_conflicts = attempt and attempt.reopen_conflicts == true
+        and not explicit.book_id
+    if carry_conflicts then
+        explicit = {
+            manual = explicit.manual,
+            pull_current = explicit.pull_current,
+            resume_conflicts = true,
+            book_id = explicit.book_id,
+            account = explicit.account,
+        }
+    end
     explicit.retry_now = self.recheck
     local _, summary = progress:has_pending(explicit)
     local queued_book = plugin.library_db:pendingOfflineBook(with_time, with_annotations)
@@ -484,6 +498,9 @@ function Sync:_run()
         local status = result and result.status
         local current = self:_manualAttempt()
         if current and status == "synced" then current.matched = true end
+        if current and status == "conflict" and result.choice_required ~= true then
+            current.reopen_conflicts = false
+        end
         if status == "error" or (status == "deferred" and result.reason == "online_task_unavailable") then
             local failed_book = tostring(result and result.book_id or book_id or "")
             if failed_book ~= ""
@@ -713,8 +730,10 @@ function Sync:gate(kind, context)
                 self.probe_failed = nil
             end
             if progress:has_pending_for_book(context.book_id) then
+                local blocked = type(progress.has_blocked_pending_for_book) == "function"
+                    and progress:has_blocked_pending_for_book(context.book_id)
                 self:_schedule()
-                return false, "progress_pending"
+                return false, blocked and "progress_conflict" or "progress_pending"
             end
         end
         if (not live and self.time_needs_reconcile) or self.stage == "progress"
@@ -749,7 +768,8 @@ function Sync:gate(kind, context)
                 tonumber(outcome.retry_after) or CONTEXT_RETRY_SECONDS)
         end
         local ambiguous = (time_row or not is_read) and outcome.write_attempted == true
-            and (error_kind == "transport" or error_kind == "unknown" or error_kind == "job")
+            and (error_kind == "transport" or error_kind == "unknown"
+                or error_kind == "job" or error_kind == "task")
         local held_row = ambiguous or (time_row and (error_kind == "rejected" or error_kind == "context"))
         local attempt = active:_manualAttempt()
         if attempt then
@@ -766,7 +786,9 @@ function Sync:gate(kind, context)
                 attempt.failure = "service_busy"
             elseif error_kind == "transport" and outcome.write_attempted == false then
                 attempt.failure = "service_unreachable"
-            elseif not held_row and error_kind ~= "empty_queue" and error_kind ~= "queue_changed" then
+            elseif not held_row and error_kind ~= "empty_queue"
+                and error_kind ~= "queue_changed"
+                and error_kind ~= "position_unavailable" then
                 attempt.failure = "unconfirmed"
             end
         end

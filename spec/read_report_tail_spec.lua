@@ -536,8 +536,92 @@ assert(not unauthenticated:_precheck() and reopened:readTimeStatus().pending == 
     "checking login twice duplicated the checkpoint")
 settings.is_cookie_configured = function() return true end
 
+-- Fix #6A: Opening a book while already offline (without ever receiving
+-- NetworkDisconnected) must flush the trailing offline span on reconnect
+-- and also on a missed NetworkConnected event.
+account = { user_vid = unique .. "-started-offline" }
+local started_offline_path = reopened:databasePath()
+active_clock, network_online, interval = 1200, false, 30
+local offline_open = new_report()
+assert(offline_open:start("reader_ready"))
+active_clock = 1220
+network_online = true
+assert(offline_open:on_network_restored()
+    and not offline_open:on_network_restored(),
+    "book opened offline did not flush trailing offline span on restore")
+assert(reopened:readTimeStatus().pending == 20
+    and reopened:onlineReadTail("book") == 0,
+    "trailing offline reading after offline open leaked into online tail")
+-- Same when NetworkConnected is missed completely: first online capture still
+-- closes the offline span into pending, then later captures resume online tail.
+offline_open:stop("reset")
+active_clock, network_online = 1300, false
+assert(offline_open:start("reader_ready"))
+active_clock, network_online = 1320, true
+assert(offline_open:_capture_active_time() == 20
+    and reopened:readTimeStatus().pending == 40
+    and reopened:onlineReadTail("book") == 0,
+    "missed reconnect after offline open misclassified offline span as online")
+active_clock = 1330
+assert(offline_open:_capture_active_time() == 10
+    and reopened:readTimeStatus().pending == 40
+    and reopened:onlineReadTail("book") == 10,
+    "healthy online reading did not resume after closing offline-open span")
+
+-- Fix #6B: A live tick denied with progress_conflict hands its row to pending
+-- right away instead of leaving it invisible in live_pending for 210 seconds.
+account = { user_vid = unique .. "-progress-conflict-handoff" }
+local conflict_handoff_path = reopened:databasePath()
+active_clock, network_online, interval = 1400, true, 30
+local conflict_report = new_report()
+conflict_report.gate = function() return false, "progress_conflict" end
+assert(conflict_report:start("reader_ready"))
+active_clock = 1430
+assert(not conflict_report:_precheck(),
+    "progress_conflict gate denial should prevent live send")
+assert(reopened:readTimeStatus().pending == 30
+    and not reopened:nextLiveReadTime("book"),
+    "live row stayed hidden in live_pending during a deferred progress conflict")
+
+-- Fix #7A: Manual mode with report_on_open=false keeps working with no open document.
+account = { user_vid = unique .. "-manual-background" }
+local manual_bg_path = reopened:databasePath()
+local manual_bg_settings = {
+    data_dir = "/tmp",
+    get = function(_self, key, default)
+        if key == "account" then return account end
+        if key == "read_report" then
+            return { enabled = true, mode = "manual", book_id = "manual-book",
+                book_title = "Manual Book", interval_seconds = 30, report_on_open = false }
+        end
+        if key == "books" then return { ["manual-book"] = { title = "Manual Book" } } end
+        return default
+    end,
+    is_cookie_configured = function() return true end,
+}
+active_clock, network_online = 1500, true
+local manual_bg = ReadReport:new{
+    settings = manual_bg_settings, client = {}, library_db = reopened,
+    scheduler = scheduler,
+    get_document = function() return nil end,
+    detect_book = function() return nil end,
+    position_provider = function() return nil, nil, false end,
+    is_online = function() return true end,
+    gate = function() return true, function() end end,
+    request_sync = function() end,
+    active_now = function() return active_clock end,
+    now = function() return active_clock end,
+}
+assert(manual_bg:start("plugin_start"), "manual background report did not start")
+active_clock = 1530
+local bg_ok, bg_book, _, bg_row = manual_bg:_precheck()
+assert(bg_ok and bg_book == "manual-book" and bg_row.elapsed_seconds == 30,
+    "manual background report without an open document failed to accumulate and claim time")
+assert(manual_bg:_apply_queued_outcome(bg_row, { accepted = true }))
+
 for _, path in ipairs({ path_a, path_offline_handoff, path_b, path_c, path_boundary_old,
-        path_boundary_new, path_boundary_missed, path_migration, ack_path, reconnect_path, auth_path }) do
+        path_boundary_new, path_boundary_missed, path_migration, ack_path, reconnect_path,
+        auth_path, started_offline_path, conflict_handoff_path, manual_bg_path }) do
     os.remove(path)
     os.remove(path .. "-wal")
     os.remove(path .. "-shm")

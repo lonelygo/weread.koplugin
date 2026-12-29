@@ -920,7 +920,11 @@ test("cancelling target chapter download clears the pending jump", function()
     f.sync:on_reader_ready()
     f.drain()
     f.choices[1].use_remote()
+    eq(f.values.books.book.pending_remote_position.chapter_uid, 22,
+        "deferred cross-chapter cloud choice persisted pending_remote_position")
     eq(f.sync:cancel_pending_jump("cancelled"), true, "pending cancelled")
+    eq(f.values.books.book.pending_remote_position, nil,
+        "cancelling target chapter download did not clear persisted pending_remote_position")
     eq(f.sync:status().state, "unverified", "returns to safe state")
     eq(f.sync:status().verified, false, "reporting stays gated")
 end)

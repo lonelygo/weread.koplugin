@@ -1862,8 +1862,7 @@ function M:openProgressTargetChapter(book, chapter)
     local cached = chapter_uid and book.cached_chapters
         and book.cached_chapters[tostring(chapter_uid)]
     if cached and file_exists(cached) then
-        self:openFile(cached)
-        return true
+        return self:openCachedChapter(book, chapter, cached)
     end
 
     local title = chapter.title
@@ -1875,6 +1874,7 @@ function M:openProgressTargetChapter(book, chapter)
             .. "Download and open it now?"
         ), title),
         ok_text = _("Download target chapter"),
+        keep_dialog_open = true,
         ok_callback = self:safeCallback(_("Download target chapter"), function()
             UIManager:close(confirm)
             self.downloader:start(book, { chapter }, "chapter", {
