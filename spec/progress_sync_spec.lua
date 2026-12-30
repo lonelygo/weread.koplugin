@@ -979,6 +979,51 @@ test("repeated cross-chapter reload failures stop looping and notify jump_failed
     eq(reloads, 2, "subsequent reopens resumed chapter reload loop")
 end)
 
+test("failed cross-chapter jump preserves local dirty page turns made during open delay", function()
+    local f = fixture({
+        bookId = "book",
+        progress = 25,
+        chapterUid = 22,
+        chapterIdx = 2,
+        chapterOffset = 150,
+        updateTime = 10,
+    })
+    f.sync.get_file_context = function()
+        return 1, chapters[1], false
+    end
+    f.sync.open_chapter = function() return true end
+    -- Persist a pending cross-chapter jump already at the reload cap.
+    f.values.books.book.pending_remote_account = "100"
+    f.values.books.book.pending_remote_position = {
+        book_id = "book",
+        chapter_uid = 22,
+        chapter_idx = 2,
+        chapter_offset = 150,
+        percent = 25,
+    }
+    f.values.books.book.pending_remote_attempts = 1
+    f.document.page = 25
+    f.sync:on_reader_ready()
+    -- Within the 0.6s open delay, the user turns to page 32.
+    f.document.page = 32
+    f.sync:on_page_update()
+    eq(f.sync:status().dirty, true, "page turn before open delay sets dirty")
+
+    -- Open delay fires, detects jump retry cap, and calls fail_pending_jump.
+    f.drain()
+    eq(f.sync:status().dirty, true,
+        "fail_pending_jump cleared dirty flag from user page turn")
+    eq(f.values.books.book.pending_remote_position, nil,
+        "expired pending_remote_position was cleared")
+
+    -- Closing offline must still preserve page 32 in pending_upload_position.
+    f.sync.is_online = function() return false end
+    f.sync:on_close_document()
+    eq(f.values.books.book.pending_upload_position ~= nil
+        and f.values.books.book.pending_upload_position.chapter_offset, 32,
+        "page turn made before jump failure was lost on offline close")
+end)
+
 test("automatic hooks stay disabled when flags are absent", function()
     local f = fixture({
         bookId = "book",

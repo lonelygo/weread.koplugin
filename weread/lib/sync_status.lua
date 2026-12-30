@@ -228,7 +228,12 @@ function SyncStatus.reviewBooks(plugin, status)
         if not by_id[id] then
             local book = BookStore.getReading(plugin.settings, id)
             local title = type(book) == "table" and book.title
-            local item = { book_id = id, title = type(title) == "string" and title ~= "" and title or id, issues = {} }
+            local item = {
+                book_id = id,
+                title = type(title) == "string" and title ~= "" and title or id,
+                issues = {},
+                review_annotations = {},
+            }
             by_id[id] = item
             items[#items + 1] = item
         end
@@ -245,6 +250,13 @@ function SyncStatus.reviewBooks(plugin, status)
         for _, issue in ipairs(db:listUnlocatedAnnotations()) do
             local item = add(issue.book_id)
             item.issues[#item.issues + 1] = issue
+        end
+    end
+    if ((status.rejected_annotations or 0) > 0 or (status.unknown_annotations or 0) > 0)
+        and type(db.listAnnotationReview) == "function" then
+        for _, record in ipairs(db:listAnnotationReview()) do
+            local item = add(record.book_id)
+            item.review_annotations[#item.review_annotations + 1] = record
         end
     end
     table.sort(items, function(a, b)

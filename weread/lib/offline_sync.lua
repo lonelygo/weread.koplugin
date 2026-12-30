@@ -362,6 +362,9 @@ function Sync:request(reason, context)
         self.probe_failed = self.plugin.library_db:accountKey()
     end
     if reason == "remote_choice_finished" and self:_manualAttempt() then manual.matched = true end
+    if reason == "choice_stale_unapplied" and self:_manualAttempt() then
+        manual.failure = "choice_stale"
+    end
     if reason == "conflict_deferred" and self:_manualAttempt() then
         local deferred_book = tostring(context.book_id or "")
         if deferred_book ~= "" then

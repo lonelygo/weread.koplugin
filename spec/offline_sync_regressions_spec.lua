@@ -965,19 +965,35 @@ do
     assert(not coord:drain(), "quarantined legacy rows kept replaying")
     assert(empty_deletes == 0 and created_reviews == 0
         and #deleted_ids == 1 and deleted_ids[1] == "bm-old",
-        "v7 migration did not perform clean single replace_delete on bm-old")
-    assert(db:localAnnotationStatus().synced == 1
+        "v8 migration did not perform clean single replace_delete on bm-old")
+    -- P0-1: Legacy pre-v1.8.17 replacements lack replacement_kind/hash, so
+    -- after deleting bm-old they must enter 'unknown' for verification rather
+    -- than blindly marking possibly-edited local text as synced.
+    assert(db:localAnnotationStatus().synced == nil
+        and db:localAnnotationStatus().unknown == 1
         and db:localAnnotationStatus().delete_unknown == 2
         and db:localAnnotationStatus().replace_delete_unknown == 1)
+    local legacy_reviews = db:listAnnotationReview()
+    local saw_legacy_unverified = false
+    for _, item in ipairs(legacy_reviews) do
+        if item.local_id == "legacy-replace"
+            and item.reason == "legacy_replacement_unverified" then
+            saw_legacy_unverified = true
+        end
+    end
+    assert(saw_legacy_unverified,
+        "legacy replacement without replacement_hash was not flagged in review list")
 
     os.remove(db_path)
     os.remove(db_path .. "-wal")
     os.remove(db_path .. "-shm")
 end
 
--- 8. P1-1: Live position ACK clears pending conflict while choice dialog is
--- open. Clicking any stale button wakes OfflineSync and ends manual sync
--- immediately so a follow-up manual tap works without waiting for heartbeat.
+-- 8. P1-1 / P1-3: Live position ACK clears pending conflict while choice
+-- dialog is open. Stale 'later' finishes manual sync immediately; stale
+-- 'use_remote'/'keep_local' on the open book immediately re-pulls and presents
+-- a valid fresh choice instead of falsely reporting 'uploaded'; offline stale
+-- 'use_remote' finishes with 'choice_stale' instead of 'uploaded'.
 for _, button in ipairs({ "use_remote", "keep_local", "later" }) do
     local env = make_env("stale-choice-" .. button)
     local p = env.plugin
@@ -1014,19 +1030,67 @@ for _, button in ipairs({ "use_remote", "keep_local", "later" }) do
     assert(not p.progress_sync:awaiting_choice(),
         "stale " .. button .. " left awaiting_choice set")
     env.drain()
-    assert(#env.manual_notices > notices_before,
-        "stale " .. button .. " did not wake OfflineSync to finish manual sync")
 
-    -- Immediately starting another manual sync must work (not silently ignored).
-    local started_count = #env.manual_notices
+    if button == "later" then
+        assert(#env.manual_notices > notices_before,
+            "stale later did not wake OfflineSync to finish manual sync")
+        local started_count = #env.manual_notices
+        assert(p.offline_sync:startManual("book_a"))
+        env.drain()
+        assert(#env.choices == 2 and env.manual_notices[started_count + 1] == "started",
+            "follow-up manual sync stayed wedged after stale later")
+        assert(env.choices[2].use_remote())
+        env.drain()
+        assert(#env.manual_notices >= started_count + 2)
+    else
+        -- Action button must NOT falsely finish with 'uploaded' while 50% vs 70%
+        -- remains unresolved: it re-pulls immediately and opens a valid choice.
+        assert(#env.manual_notices == notices_before,
+            "stale " .. button .. " falsely terminated manual sync without rechecking")
+        assert(#env.choices == 2 and p.progress_sync:awaiting_choice("book_a"),
+            "stale " .. button .. " did not re-pull and present a fresh valid choice")
+        assert(env.choices[2].use_remote() == true,
+            "fresh choice after stale " .. button .. " failed to apply remote progress")
+        env.drain()
+        assert(#env.manual_notices == notices_before + 1
+            and env.manual_notices[#env.manual_notices] == "matched",
+            "manual sync did not finish cleanly after resolving fresh choice")
+    end
+    env.cleanup()
+end
+
+-- Closed-book stale use_remote reports choice_stale (never 'uploaded') and allows retry.
+do
+    local env = make_env("stale-choice-closed-book")
+    local p = env.plugin
+    local account_id = env.values.account.user_vid
+    local pending_pos = {
+        book_id = "book_a", chapter_uid = 10, chapter_offset = 500, percent = 50, captured_at = 1,
+    }
+    env.set_book("book_a", 50)
+    env.remotes.book_a = {
+        bookId = "book_a", progress = 70, chapterUid = 10,
+        chapterIdx = 1, chapterOffset = 700, updateTime = 20,
+    }
+    env.values.books.book_a.pending_upload_account = account_id
+    env.values.books.book_a.pending_upload_position = pending_pos
+    env.values.books.book_a.pending_upload_blocked = true
+    env.values.books.book_a.pending_upload_prompted = true
+    SyncStatus.invalidate(env.settings)
+
+    p.offline_sync:activate()
+    env.advance(1)
+    env.drain()
     assert(p.offline_sync:startManual("book_a"))
+    env.advance(1)
     env.drain()
-    assert(#env.choices == 2 and env.manual_notices[started_count + 1] == "started",
-        "follow-up manual sync stayed wedged after stale " .. button)
-    assert(env.choices[2].use_remote())
+    p.progress_sync:on_live_position_ack("book_a", pending_pos, env.db:accountKey())
+    env.set_book("book_b", 28)
+    assert(env.choices[1].use_remote() == false)
     env.drain()
-    assert(#env.manual_notices >= started_count + 2,
-        "follow-up manual sync did not finish after resolving new choice for " .. button)
+    assert(env.manual_notices[#env.manual_notices] == "choice_stale",
+        "closed-book stale use_remote did not report choice_stale: "
+            .. tostring(env.manual_notices[#env.manual_notices]))
     env.cleanup()
 end
 
@@ -1121,6 +1185,314 @@ do
         "discovering progress conflict left live_pending reading time hidden: "
             .. tostring(snap.pending_seconds))
     env.cleanup()
+end
+
+-- 11. v1.8.17 audit P0-2, P0-3, P0-4 & P1-1:
+-- (a) P0-2: After 3x rejection of replace_delete_pending, deleting locally
+--     cleans up BOTH old bm and new rv1 (no cloud orphan); editing to v2
+--     cleans up old bm and then uploads v2 (no stuck rejected row).
+-- (b) P0-3: Editing a synced highlight/thought to an ambiguous selection clears
+--     upload_payload, and then deleting locally STILL deletes remote bm/rv
+--     using preserved remote_payload (no stuck unlocated delete_pending).
+-- (c) P0-4: Editing selection to ambiguous_selection while inflight OR during
+--     replace_delete_pending invalidates upload_payload and never sends stale
+--     coordinates to WeRead.
+-- (d) P1-1: Rejection count is version-bound (v1 rejected 2x -> edit v2 ->
+--     v2 rejected 1x stays pending; inflight v1 3rd rejection after local edit
+--     to v2 or local delete never freezes v2 or leaves a deleted row in review).
+do
+    local unique = os.tmpname()
+    os.remove(unique)
+    local books_table = { book = { book_id = "book", title = "Audit Book" } }
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-v1818-ann" } end
+            if key == "sync" then return { upload_annotations = true } end
+            if key == "books" then return books_table end
+            return default
+        end,
+    }
+    local db = LibraryDB:new(settings)
+    local path = db:databasePath()
+    local active_task
+    local worker = {
+        busy = function() return active_task ~= nil end,
+        start = function(_self, opts) active_task = opts; return true, {} end,
+    }
+    local cloud_bm, cloud_rv = {}, {}
+    local bm_seq, rv_seq = 0, 0
+    local remove_bm_fail = false
+    local create_bm_fail = false
+    local submitted_bm, submitted_rv = {}, {}
+    local ambig_ids = {}
+
+    local coord = OfflineAnnotations:new{
+        library_db = db,
+        settings = settings,
+        client = {
+            add_bookmark = function(_self, payload)
+                submitted_bm[#submitted_bm + 1] = payload
+                if create_bm_fail then return nil, "rejected" end
+                bm_seq = bm_seq + 1
+                local id = "bm-" .. bm_seq
+                cloud_bm[id] = { text = payload.markText, range = payload.range }
+                return id
+            end,
+            add_private_review = function(_self, payload)
+                submitted_rv[#submitted_rv + 1] = payload
+                rv_seq = rv_seq + 1
+                local id = "rv-" .. rv_seq
+                cloud_rv[id] = {
+                    content = payload.content,
+                    text = payload.markText,
+                    range = payload.range,
+                }
+                return id
+            end,
+            remove_bookmark = function(_self, id)
+                if remove_bm_fail then return false, "rejected" end
+                assert(cloud_bm[id], "unexpected remove_bookmark for " .. tostring(id))
+                cloud_bm[id] = nil
+                return true
+            end,
+            remove_private_review = function(_self, id, ctx)
+                assert(cloud_rv[id], "unexpected remove_private_review for " .. tostring(id))
+                assert(ctx and ctx.chapterUid and ctx.range,
+                    "remove_private_review missing remote_payload coordinates")
+                cloud_rv[id] = nil
+                return true
+            end,
+        },
+        worker = worker,
+        scheduler = { scheduleIn = function() end, unschedule = function() end },
+        resolver = {
+            resolve = function(_doc, _book, ann)
+                if ambig_ids[ann.id] then return nil, "ambiguous_selection" end
+                return {
+                    bookId = "book",
+                    chapterUid = 1,
+                    chapterIdx = 1,
+                    range = ann.range or "33-40",
+                    markText = ann.text,
+                    bookVersion = 1,
+                }
+            end,
+        },
+        is_online = function() return true end,
+        request_sync = function() end,
+        get_document = function() return { file = "/book.epub" } end,
+        get_book = function() return books_table.book end,
+        get_store = function() return {} end,
+        get_annotations = function() return {} end,
+        get_session = function() return 1 end,
+    }
+    local function finish_task()
+        local task = assert(active_task)
+        active_task = nil
+        local ok, val = pcall(task.task, { checkCancelled = function() end })
+        task.on_done({ ok = ok, value = val })
+    end
+    local function expire_backoff()
+        local raw = assert(db:open())
+        raw:exec("UPDATE local_annotation_outbox SET last_attempt_at=0")
+        raw:close()
+    end
+    local function count_map(tbl)
+        local n = 0
+        for _ in pairs(tbl) do n = n + 1 end
+        return n
+    end
+
+    -- P0-2A: Reject replace_delete 3x -> delete locally -> service recovers ->
+    -- deletes BOTH bm-1 AND rv-1 (zero cloud orphans).
+    local anns = { { id = "p02a", page = "p1", text = "水&光", drawer = "lighten" } }
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    assert(coord:drain()); finish_task()
+    remove_bm_fail = true
+    anns[1].note = "v1"
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    assert(coord:drain()); finish_task()
+    for _ = 1, 3 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    assert(db:localAnnotationStatus().rejected == 1)
+    -- Review books must list the book & rejected annotation (P1-1 UI check).
+    local review_plugin = { settings = settings, library_db = db }
+    SyncStatus.invalidate(settings)
+    local st = SyncStatus.get(review_plugin)
+    local rbooks = SyncStatus.reviewBooks(review_plugin, st)
+    assert(st.state == "review" and st.rejected_annotations == 1
+        and #rbooks == 1 and rbooks[1].book_id == "book"
+        and #rbooks[1].review_annotations == 1
+        and rbooks[1].review_annotations[1].note == "v1",
+        "rejected annotation missing from SyncStatus.reviewBooks")
+    -- Delete locally, recover service, drain completely.
+    anns = {}
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    remove_bm_fail = false
+    expire_backoff()
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_bm) == 0 and count_map(cloud_rv) == 0,
+        "deleting rejected replace_delete_pending left cloud orphan")
+    assert(next(db:localAnnotationStatus()) == nil,
+        "outbox row remained after cleaning both bm and rv")
+
+    -- P0-2B: Reject replace_delete 3x -> edit to v2 -> service recovers ->
+    -- deletes old bm, then replaces rv1 with rv2 ("v2").
+    anns = { { id = "p02b", page = "p2", text = "水&光", drawer = "lighten" } }
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    assert(coord:drain()); finish_task()
+    remove_bm_fail = true
+    anns[1].note = "v1"
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    assert(coord:drain()); finish_task()
+    for _ = 1, 3 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    assert(db:localAnnotationStatus().rejected == 1)
+    anns[1].note = "v2"
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    remove_bm_fail = false
+    expire_backoff()
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_bm) == 0 and count_map(cloud_rv) == 1)
+    local _, only_rv = next(cloud_rv)
+    assert(only_rv.content == "v2" and db:localAnnotationStatus().synced == 1,
+        "editing rejected replace_delete_pending did not sync v2")
+    anns = {}
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_bm) == 0 and count_map(cloud_rv) == 0)
+
+    -- P0-3: Edit synced highlight & thought to ambiguous_selection -> delete
+    -- both locally -> both delete remotely via preserved remote_payload.
+    anns = {
+        { id = "p03-bm", page = "p3", text = "水&光", range = "33-40", drawer = "lighten" },
+        { id = "p03-rv", page = "p4", text = "水&光", note = "n", range = "50-57", drawer = "lighten" },
+    }
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_bm) == 1 and count_map(cloud_rv) == 1)
+    ambig_ids["p03-bm"], ambig_ids["p03-rv"] = true, true
+    anns[1].text, anns[2].text = "水", "水"
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    assert(not coord:drain(), "ambiguous edits should not upload stale payloads")
+    assert(db:offlineStatus(false).unlocated_annotations == 2)
+    anns = {}
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    assert(db:offlineStatus(false).unlocated_annotations == 0,
+        "deleted annotations were still counted as unlocated")
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_bm) == 0 and count_map(cloud_rv) == 0
+        and next(db:localAnnotationStatus()) == nil,
+        "deleted annotations after localization failure stayed stuck in outbox")
+    ambig_ids["p03-bm"], ambig_ids["p03-rv"] = nil, nil
+
+    -- P0-4A: Edit selection to ambiguous_selection while create is inflight ->
+    -- stale coordinates must never be reused for the edited selection.
+    anns = { { id = "p04a", page = "p5", text = "水&光", range = "33-40", drawer = "lighten" } }
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    assert(coord:drain() and active_task)
+    ambig_ids["p04a"] = true
+    anns[1].text = "水"
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    finish_task()
+    assert(db:localAnnotationStatus().update_pending == 1
+        and not coord:drain(),
+        "inflight edit with ambiguous_selection reused stale upload_payload")
+    local unloc4a = db:listUnlocatedAnnotations()
+    assert(#unloc4a == 1 and unloc4a[1].reason == "ambiguous_selection",
+        "inflight ambiguous_selection lost diagnostic reason")
+    ambig_ids["p04a"] = nil
+    anns = {}
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    while coord:drain() do finish_task() end
+
+    -- P0-4B: Edit selection to ambiguous_selection while replace_delete_pending ->
+    -- delete old bm succeeds, row transitions to unlocated update_pending (no stale upload).
+    anns = { { id = "p04b", page = "p6", text = "水&光", range = "33-40", drawer = "lighten" } }
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    while coord:drain() do finish_task() end
+    remove_bm_fail = true
+    anns[1].note = "note1"
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    assert(coord:drain()); finish_task()
+    assert(db:localAnnotationStatus().replace_delete_pending == 1)
+    ambig_ids["p04b"] = true
+    anns[1].text = "水"
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    remove_bm_fail = false
+    expire_backoff()
+    assert(coord:drain()); finish_task()
+    assert(db:localAnnotationStatus().update_pending == 1
+        and not coord:drain(),
+        "replace_delete_pending edit with ambiguous_selection reused stale upload_payload")
+    local unloc4b = db:listUnlocatedAnnotations()
+    assert(#unloc4b == 1 and unloc4b[1].reason == "ambiguous_selection")
+    ambig_ids["p04b"] = nil
+    anns = {}
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    while coord:drain() do finish_task() end
+
+    -- P1-1: Version-bound rejection budget & inflight edit/delete during 3rd rejection.
+    create_bm_fail = true
+    anns = { { id = "p11-edit", page = "p7", text = "v1", drawer = "lighten" } }
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    for _ = 1, 2 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    -- Edit v1 -> v2 after 2 rejections; 1 rejection of v2 must NOT freeze it.
+    anns[1].text = "v2"
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    expire_backoff()
+    assert(coord:drain()); finish_task()
+    assert(db:localAnnotationStatus().local_only == 1
+        and db:localAnnotationStatus().rejected == nil,
+        "v1 rejection count carried over to v2")
+    -- Start 3rd attempt of v2 (after 2nd rejection), edit to v3 while inflight ->
+    -- v2's 3rd rejection must NOT freeze v3!
+    expire_backoff()
+    assert(coord:drain()); finish_task()
+    expire_backoff()
+    assert(coord:drain() and active_task)
+    anns[1].text = "v3"
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    finish_task()
+    assert(db:localAnnotationStatus().local_only == 1
+        and db:localAnnotationStatus().rejected == nil,
+        "stale 3rd rejection of v2 froze newer local version v3")
+    create_bm_fail = false
+    assert(coord:drain()); finish_task()
+    assert(db:localAnnotationStatus().synced == 1
+        and submitted_bm[#submitted_bm].markText == "v3",
+        "v3 did not upload cleanly after stale v2 rejection")
+
+    -- Inflight 3rd rejection after local delete removes the row cleanly.
+    create_bm_fail = true
+    anns[2] = { id = "p11-del", page = "p8", text = "drop-me", drawer = "lighten" }
+    assert(coord:capture("book", "/book.epub", anns, { anns[2] }))
+    for _ = 1, 2 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    expire_backoff()
+    assert(coord:drain() and active_task)
+    table.remove(anns, 2)
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    finish_task()
+    assert(db:localAnnotationStatus().rejected == nil
+        and db:localAnnotationStatus().local_only == nil,
+        "locally deleted annotation remained in rejected review after 3rd failure")
+    create_bm_fail = false
+
+    SyncStatus.invalidateAccount(settings)
+    os.remove(path)
+    os.remove(path .. "-wal")
+    os.remove(path .. "-shm")
 end
 
 helper.cleanup()

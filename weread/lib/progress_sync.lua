@@ -641,6 +641,7 @@ function ProgressSync:_apply_remote(remote, context, options)
     if not target then return false, reason end
 
     if target.requires_chapter_open then
+        local previous_dirty = self.dirty
         self:_clear_verified("switching_chapter")
         self.dirty = false
         self.pending_jump = {
@@ -657,6 +658,7 @@ function ProgressSync:_apply_remote(remote, context, options)
             self.open_chapter, context.book, target.chapter)
         if not open_ok or opened == false then
             self.pending_jump = nil
+            self.dirty = previous_dirty
             self.state = "error"
             return false, (open_ok and open_error or opened)
                 or "target_chapter_unavailable"
@@ -1206,7 +1208,6 @@ function ProgressSync:fail_pending_jump(book_id, reason, expected_chapter_uid)
     if pending_match then
         self.pending_jump = nil
     end
-    self.dirty = false
     self.state = "error"
     self:_persist(book_id, {
         pending_remote_position = false,
@@ -1224,7 +1225,6 @@ function ProgressSync:cancel_pending_jump(reason)
     if not self.pending_jump then return false end
     local book_id = self.pending_jump.book_id
     self.pending_jump = nil
-    self.dirty = false
     self.state = "unverified"
     if book_id then
         local state = BookStore.getReading(self.settings, book_id)
@@ -1610,6 +1610,27 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
             resume_conflicts = resume_conflicts == true,
         })
     end
+    local function stale_choice(recheck_action)
+        resolved = true
+        release_choice()
+        if recheck_action then
+            local open_book = tostring(self.detect_book() or "")
+            if open_book == candidate.book_id and self.get_document()
+                and self.is_online() then
+                self:request_sync("choice_stale_recheck", {
+                    book_id = candidate.book_id,
+                    manual = true,
+                    pull_current = true,
+                    delay = 0,
+                })
+                return false
+            end
+            self:request_sync("choice_stale_unapplied", { delay = 0 })
+            return false
+        end
+        self:request_sync("choice_stale", { delay = 0 })
+        return false
+    end
     local context = {
         book_id = candidate.book_id,
         book_title = book.title or book.summary or candidate.book_id,
@@ -1619,10 +1640,7 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         relation = relation,
         keep_local = function()
             if not current() then
-                resolved = true
-                release_choice()
-                self:request_sync("choice_stale", { delay = 0 })
-                return false
+                return stale_choice(true)
             end
             self:_persist(candidate.book_id, {
                 pending_upload_blocked = false,
@@ -1660,10 +1678,7 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         end,
         use_remote = function()
             if not current() then
-                resolved = true
-                release_choice()
-                self:request_sync("choice_stale", { delay = 0 })
-                return false
+                return stale_choice(true)
             end
             release_choice()
             if not self.is_online() then
@@ -1723,8 +1738,11 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
                 remote_patch
             )
             if not cleared then
-                self:request_sync("remote_choice_stale", { delay = 0 })
-                return false
+                if applied_to_open_book then
+                    continue_sync("remote_choice_finished", true)
+                    return true
+                end
+                return stale_choice(true)
             end
             self:_note_sync_ack()
             continue_sync("remote_choice_finished", true)
@@ -1732,10 +1750,7 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         end,
         later = function()
             if not current() then
-                resolved = true
-                release_choice()
-                self:request_sync("choice_stale", { delay = 0 })
-                return false
+                return stale_choice(false)
             end
             continue_sync("conflict_deferred", false, candidate.book_id)
             return true

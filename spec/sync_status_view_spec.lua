@@ -400,7 +400,34 @@ assert(shown_message:find("Reading%-time success receipts during this sync: 30 s
 package.loaded.gettext.current_lang = "zh_CN"
 status.state, status.pending_seconds, status.pending_annotations = "review", 0, 0
 status.pending_progress, status.unknown_seconds, status.unknown_annotations = 0, 0, 0
+status.rejected_annotations = 1
+status.review_time_count = 0
 assert(view:getOfflineSyncStatusText() == "微信读书　有记录需处理")
+review_books = {
+    {
+        book_id = "b-rej",
+        title = "三体",
+        issues = {},
+        review_annotations = {
+            {
+                sync_state = "rejected",
+                reason = "rejected",
+                text = "给岁月以文明",
+                note = "测试批注",
+            },
+        },
+    },
+}
+view:showPendingSyncReview()
+assert(opened and opened.body.text:find("书籍：三体", 1, true)
+    and opened.body.text:find("已拒绝标注", 1, true)
+    and opened.body.text:find("微信读书拒绝了该标注", 1, true)
+    and opened.body.text:find("测试批注", 1, true),
+    "pending review view did not render rejected annotation book, reason and excerpt")
+opened.buttons[1][1].callback()
+view:showManualSyncResult("choice_stale", status)
+assert(shown_message:find("本次选择未执行", 1, true),
+    "choice_stale manual sync message was missing or misleading")
 status.state = "idle"
 assert(view:getOfflineSyncStatusText() == "微信读书　暂无待传记录")
 status.state, status.last_confirmed_at = "synced", os.time()

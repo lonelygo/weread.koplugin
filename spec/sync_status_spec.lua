@@ -319,13 +319,23 @@ local heavy_plugin = {
 }
 assert(SyncStatus.get(heavy_plugin).state == "idle")
 
--- Rejected annotations surface as review status for user inspection.
+-- Rejected annotations surface as review status for user inspection and
+-- populate SyncStatus.reviewBooks with the owning book, reason and excerpt.
 local rejected_ann_plugin = {
     settings = heavy_settings,
     library_db = {
         accountKey = function() return "heavy-rejected" end,
         offlineStatus = function()
             return { available = true, annotations = { rejected = 2 } }
+        end,
+        listPendingSyncBooks = function() return {} end,
+        listAnnotationReview = function()
+            return {
+                {
+                    local_id = "ko:r1", book_id = "book-rej", sync_state = "rejected",
+                    reason = "rejected", text = "Highlighted excerpt", note = "My note",
+                },
+            }
         end,
     },
 }
@@ -334,6 +344,11 @@ local rejected_ann_status = SyncStatus.get(rejected_ann_plugin)
 assert(rejected_ann_status.state == "review"
     and rejected_ann_status.rejected_annotations == 2,
     "rejected annotations did not surface as review status")
+local rejected_books = SyncStatus.reviewBooks(rejected_ann_plugin, rejected_ann_status)
+assert(#rejected_books == 1 and rejected_books[1].book_id == "book-rej"
+    and #rejected_books[1].review_annotations == 1
+    and rejected_books[1].review_annotations[1].note == "My note",
+    "rejected annotations did not appear in SyncStatus.reviewBooks")
 SyncStatus.invalidate(heavy_settings)
 assert(SyncStatus.get(heavy_plugin).state == "idle")
 heavy_values.books = {}

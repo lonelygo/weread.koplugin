@@ -73,6 +73,7 @@ local result_messages = {
     unconfirmed = "WeRead did not confirm the upload.",
     receipt_not_saved = "WeRead replied successfully, but this Kindle could not save the receipt. Check the record before retrying.",
     progress_failed = "Could not sync reading progress with WeRead.",
+    choice_stale = "Progress changed while choosing. Your selection was not applied; sync again to check.",
     unknown = "The upload result is uncertain. Check these records in WeRead before retrying.",
     conflict = "Sync paused. Choose which reading progress to keep to continue.",
     pending = "Pending records are saved. Open Review records for details by book.",
@@ -562,6 +563,28 @@ local location_reasons = {
     position_pending = "A verified text location is not available yet.",
 }
 
+local annotation_review_reasons = {
+    rejected = "WeRead rejected this annotation.",
+    unknown = "WeRead reply was not received.",
+    interrupted_inflight = "Sync was interrupted before WeRead replied.",
+    worker_no_result = "Background upload ended without a response.",
+    legacy_missing_remote_id = "Older sync record is missing its WeRead ID.",
+    legacy_replacement_unverified = "Older replacement could not be verified automatically.",
+    missing_remote_payload = "Stored WeRead coordinates for remote deletion are missing.",
+}
+
+local function annotationReviewSummary(record)
+    local label = record.sync_state == "rejected"
+        and _("Rejected annotation") or _("Unconfirmed annotation")
+    local reason = _(annotation_review_reasons[record.reason] or record.reason or "unknown")
+    local snippet = (type(record.note) == "string" and record.note ~= "") and record.note
+        or (type(record.text) == "string" and record.text ~= "") and record.text or ""
+    if snippet ~= "" then
+        return T(_("%1 (%2): %3"), label, reason, snippet)
+    end
+    return T(_("%1: %2"), label, reason)
+end
+
 local function hasRecords(status)
     return status.state == "pending" or status.state == "conflict"
         or status.state == "unknown" or status.state == "review"
@@ -591,11 +614,14 @@ function M:showPendingSyncReview()
         if (book.annotations or 0) > 0 then
             lines[#lines + 1] = T(_("Highlights and notes pending: %1"), book.annotations)
         end
-        for _j, issue in ipairs(book.issues) do
+        for _j, issue in ipairs(book.issues or {}) do
             lines[#lines + 1] = T(_("%1 annotations without a location: %2"),
                 issue.count, _(location_reasons[issue.reason] or location_reasons.position_pending))
             local file = issue.document_path and issue.document_path:match("([^/]+)$")
             if file then lines[#lines + 1] = T(_("Original file: %1"), file) end
+        end
+        for _j, record in ipairs(book.review_annotations or {}) do
+            lines[#lines + 1] = annotationReviewSummary(record)
         end
     end
     if (status.unknown_annotations or 0) > 0 then

@@ -466,12 +466,34 @@ local function remove_annotation(client, remote_kind, remote_id, payload)
     return client:remove_bookmark(remote_id, payload)
 end
 
+local function delete_context_for(row)
+    return copy(row.remote_payload or row.upload or { bookId = row.book_id })
+end
+
+local function reject_signature(row)
+    return table.concat({
+        tostring(row.original_state or row.sync_state or ""),
+        tostring(row.content_hash or ""),
+        tostring(row.remote_id or ""),
+        tostring(row.replacement_id or ""),
+    }, "\31")
+end
+
 local function perform(client, row)
-    local replacing = row.sync_state == "update_pending"
-        or (row.sync_state == "delete_pending" and row.present)
-    if row.sync_state == "replace_delete_pending" then
+    local delete_payload = delete_context_for(row)
+    if row.sync_state == "replace_delete_pending"
+        or (row.sync_state == "delete_pending"
+            and tostring(row.replacement_id or "") ~= "") then
+        if tostring(row.remote_id or "") == "" then
+            return {
+                action = "replace_delete",
+                accepted = false,
+                reason = "unknown",
+                replacement_id = row.replacement_id,
+            }
+        end
         local removed, reason = remove_annotation(
-            client, row.remote_kind, row.remote_id, row.upload)
+            client, row.remote_kind, row.remote_id, delete_payload)
         return {
             action = "replace_delete",
             accepted = removed == true,
@@ -479,13 +501,15 @@ local function perform(client, row)
             replacement_id = row.replacement_id,
         }
     end
+    local replacing = row.sync_state == "update_pending"
+        or (row.sync_state == "delete_pending" and row.present)
     if replacing then
         local replacement_id, create_reason = create_annotation(client, row)
         if not replacement_id then
             return { action = "replace_create", reason = create_reason }
         end
         local removed, remove_reason = remove_annotation(
-            client, row.remote_kind, row.remote_id, row.upload)
+            client, row.remote_kind, row.remote_id, delete_payload)
         return {
             action = "replace",
             accepted = removed == true,
@@ -498,7 +522,7 @@ local function perform(client, row)
             return { action = "delete", accepted = false, reason = "unknown" }
         end
         local removed, reason = remove_annotation(
-            client, row.remote_kind, row.remote_id, row.upload)
+            client, row.remote_kind, row.remote_id, delete_payload)
         return { action = "delete", accepted = removed == true, reason = reason }
     end
     local remote_id, reason = create_annotation(client, row)
@@ -547,8 +571,10 @@ function OfflineAnnotations:_finish(row, result)
             sync_state = "synced",
             remote_id = outcome.remote_id,
             remote_kind = row.kind,
+            remote_payload = row.upload_raw or "",
             submitted_hash = row.content_hash,
             reject_count = 0,
+            reject_hash = "",
         })
     elseif outcome.action == "delete" and outcome.accepted then
         acknowledged = self.library_db:updateLocalAnnotationWork(row, { delete = true })
@@ -558,11 +584,14 @@ function OfflineAnnotations:_finish(row, result)
                 sync_state = "synced",
                 remote_id = outcome.replacement_id,
                 remote_kind = row.kind,
+                remote_payload = row.upload_raw or "",
                 replacement_id = "",
                 replacement_kind = "",
                 replacement_hash = "",
+                replacement_payload = "",
                 submitted_hash = row.content_hash,
                 reject_count = 0,
+                reject_hash = "",
             })
         else
             self.library_db:updateLocalAnnotationWork(row, {
@@ -571,54 +600,92 @@ function OfflineAnnotations:_finish(row, result)
                 replacement_id = outcome.replacement_id,
                 replacement_kind = row.kind,
                 replacement_hash = row.content_hash,
+                replacement_payload = row.upload_raw or "",
                 reject_count = 0,
+                reject_hash = "",
                 last_error = outcome.reason,
             })
         end
     elseif outcome.action == "replace_delete" and outcome.accepted then
-        local actual_kind = type(row.replacement_kind) == "string"
-            and row.replacement_kind ~= "" and row.replacement_kind or row.kind
-        local submitted_hash = type(row.replacement_hash) == "string"
-            and row.replacement_hash ~= "" and row.replacement_hash or row.content_hash
-        acknowledged = self.library_db:updateLocalAnnotationWork(row, {
-            sync_state = "synced",
-            remote_id = outcome.replacement_id,
-            remote_kind = actual_kind,
-            replacement_id = "",
-            replacement_kind = "",
-            replacement_hash = "",
-            submitted_hash = submitted_hash,
-            reject_count = 0,
-        })
+        local promoted_payload = type(row.replacement_payload_raw) == "string"
+            and row.replacement_payload_raw ~= "" and row.replacement_payload_raw
+            or row.remote_payload_raw or ""
+        local has_verified_replacement = type(row.replacement_kind) == "string"
+            and row.replacement_kind ~= ""
+            and type(row.replacement_hash) == "string"
+            and row.replacement_hash ~= ""
+        if has_verified_replacement then
+            acknowledged = self.library_db:updateLocalAnnotationWork(row, {
+                sync_state = "synced",
+                remote_id = outcome.replacement_id,
+                remote_kind = row.replacement_kind,
+                remote_payload = promoted_payload,
+                replacement_id = "",
+                replacement_kind = "",
+                replacement_hash = "",
+                replacement_payload = "",
+                submitted_hash = row.replacement_hash,
+                reject_count = 0,
+                reject_hash = "",
+            })
+        else
+            -- Legacy pre-v1.8.17 rows did not store the replacement's submitted
+            -- kind or content hash. After deleting the old remote record we
+            -- cannot assume current local edits match the created replacement,
+            -- so quarantine for verification instead of marking synced.
+            self.library_db:updateLocalAnnotationWork(row, {
+                sync_state = "unknown",
+                remote_id = outcome.replacement_id,
+                remote_kind = "",
+                remote_payload = promoted_payload,
+                replacement_id = "",
+                replacement_kind = "",
+                replacement_hash = "",
+                replacement_payload = "",
+                reject_count = 0,
+                reject_hash = "",
+                last_error = "legacy_replacement_unverified",
+            })
+            logger.warn("legacy replacement requires verification:",
+                "local_id=", row.local_id, "remote_id=", tostring(outcome.replacement_id))
+        end
     else
         local reason = outcome.reason or "rejected"
         local ambiguous = reason == "unknown"
         local retryable_transient = reason == "authentication_required"
             or reason == "service_busy"
         local state = row.original_state or row.sync_state
-        local reject_count = tonumber(row.reject_count) or 0
-        local rejected_held = false
+        local sig = reject_signature(row)
+        local reject_count = row.reject_hash == sig
+            and (tonumber(row.reject_count) or 0) or 0
+        local reject_hash = row.reject_hash == sig and sig or ""
+        local rejected_attempt = false
         if ambiguous then
             state = unknown_state_for(row, outcome.action)
         elseif not retryable_transient then
+            rejected_attempt = true
             reject_count = reject_count + 1
+            reject_hash = sig
             if reject_count >= MAX_ANNOTATION_REJECTIONS then
                 state = "rejected"
-                rejected_held = true
             end
         end
-        self.library_db:updateLocalAnnotationWork(row, {
+        local _, final_state, superseded = self.library_db:updateLocalAnnotationWork(row, {
             sync_state = state,
+            submitted_hash = row.content_hash,
+            rejected_attempt = rejected_attempt,
             reject_count = reject_count,
+            reject_hash = reject_hash,
             last_error = reason,
         })
+        local rejected_held = final_state == "rejected"
         if ambiguous then
             logger.warn("annotation upload result unknown:", "local_id=", row.local_id)
         elseif rejected_held then
             logger.warn("annotation upload held after repeated refusal:",
                 "local_id=", row.local_id, "reason=", tostring(reason))
         end
-        return (ambiguous or rejected_held) and 1 or 60, rejected_held
+        return (ambiguous or rejected_held or superseded) and 1 or 60, rejected_held
     end
     if acknowledged then
         require("weread.lib.sync_status").noteAck(self, self.now())

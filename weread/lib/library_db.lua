@@ -12,7 +12,7 @@ end
 
 local LibraryDB = {}
 LibraryDB.__index = LibraryDB
-local SCHEMA_VERSION = 7
+local SCHEMA_VERSION = 8
 local CST_OFFSET_SECONDS = 8 * 60 * 60
 -- Shared by every LibraryDB object in this KOReader process. Rows carrying a
 -- different token came from a crashed/restarted process and can be recovered
@@ -227,10 +227,28 @@ end
 
 local function repair_legacy_annotation_outbox(db)
     addMissingColumns(db, "local_annotation_outbox", {
+        remote_payload = "TEXT NOT NULL DEFAULT ''",
         replacement_kind = "TEXT NOT NULL DEFAULT ''",
         replacement_hash = "TEXT NOT NULL DEFAULT ''",
+        replacement_payload = "TEXT NOT NULL DEFAULT ''",
         reject_count = "INTEGER NOT NULL DEFAULT 0",
+        reject_hash = "TEXT NOT NULL DEFAULT ''",
     })
+    -- Backfill durable remote/replacement payloads from upload_payload so
+    -- deleting an existing remote record never depends on current local text
+    -- localization.
+    db:exec([[
+        UPDATE local_annotation_outbox
+           SET remote_payload=upload_payload
+         WHERE remote_id<>'' AND remote_payload=''
+           AND upload_payload IS NOT NULL AND upload_payload<>''
+    ]])
+    db:exec([[
+        UPDATE local_annotation_outbox
+           SET replacement_payload=upload_payload
+         WHERE replacement_id<>'' AND replacement_payload=''
+           AND upload_payload IS NOT NULL AND upload_payload<>''
+    ]])
     -- Older versions could flip delete_unknown rows back to delete_pending
     -- with an empty remote_id, or downgrade replace_delete_pending rows back
     -- to delete_pending after replacement_id was already created remotely.
@@ -257,6 +275,21 @@ local function repair_legacy_annotation_outbox(db)
                END,
                claim_token='', claimed_at=0
          WHERE sync_state='delete_pending' AND remote_id='' AND replacement_id=''
+    ]])
+    -- An absent private review deletion without any stored coordinates cannot
+    -- satisfy review/delete; quarantine it so it never stays stuck pending.
+    db:exec([[
+        UPDATE local_annotation_outbox
+           SET sync_state='delete_unknown',
+               last_error=CASE
+                   WHEN last_error IS NULL OR last_error='' THEN 'missing_remote_payload'
+                   ELSE last_error
+               END,
+               claim_token='', claimed_at=0
+         WHERE present=0 AND sync_state='delete_pending'
+           AND remote_id<>'' AND remote_kind='thought'
+           AND (remote_payload IS NULL OR remote_payload='')
+           AND (upload_payload IS NULL OR upload_payload='')
     ]])
 end
 
@@ -366,26 +399,29 @@ function LibraryDB:open()
         ]])
         db:exec([[
             CREATE TABLE IF NOT EXISTS local_annotation_outbox (
-                local_id        TEXT PRIMARY KEY,
-                book_id         TEXT NOT NULL,
-                document_path   TEXT NOT NULL,
-                kind            TEXT NOT NULL,
-                payload         TEXT NOT NULL,
-                upload_payload  TEXT,
-                present         INTEGER NOT NULL DEFAULT 1,
-                sync_state      TEXT NOT NULL DEFAULT 'local_only',
-                remote_id       TEXT NOT NULL DEFAULT '',
-                remote_kind     TEXT NOT NULL DEFAULT '',
-                replacement_id  TEXT NOT NULL DEFAULT '',
-                replacement_kind TEXT NOT NULL DEFAULT '',
-                replacement_hash TEXT NOT NULL DEFAULT '',
-                reject_count    INTEGER NOT NULL DEFAULT 0,
-                created_at      INTEGER NOT NULL,
-                updated_at      INTEGER NOT NULL,
-                last_attempt_at INTEGER NOT NULL DEFAULT 0,
-                last_error      TEXT
-                , claim_token   TEXT NOT NULL DEFAULT ''
-                , claimed_at    INTEGER NOT NULL DEFAULT 0
+                local_id            TEXT PRIMARY KEY,
+                book_id             TEXT NOT NULL,
+                document_path       TEXT NOT NULL,
+                kind                TEXT NOT NULL,
+                payload             TEXT NOT NULL,
+                upload_payload      TEXT,
+                remote_payload      TEXT NOT NULL DEFAULT '',
+                present             INTEGER NOT NULL DEFAULT 1,
+                sync_state          TEXT NOT NULL DEFAULT 'local_only',
+                remote_id           TEXT NOT NULL DEFAULT '',
+                remote_kind         TEXT NOT NULL DEFAULT '',
+                replacement_id      TEXT NOT NULL DEFAULT '',
+                replacement_kind    TEXT NOT NULL DEFAULT '',
+                replacement_hash    TEXT NOT NULL DEFAULT '',
+                replacement_payload TEXT NOT NULL DEFAULT '',
+                reject_count        INTEGER NOT NULL DEFAULT 0,
+                reject_hash         TEXT NOT NULL DEFAULT '',
+                created_at          INTEGER NOT NULL,
+                updated_at          INTEGER NOT NULL,
+                last_attempt_at     INTEGER NOT NULL DEFAULT 0,
+                last_error          TEXT
+                , claim_token       TEXT NOT NULL DEFAULT ''
+                , claimed_at        INTEGER NOT NULL DEFAULT 0
             ) WITHOUT ROWID
         ]])
         db:exec([[
@@ -1329,7 +1365,13 @@ function LibraryDB:offlineStatus(include_review)
             row = time_stmt:step()
         end
         annotation_stmt = db:prepare([[
-            SELECT sync_state, COUNT(*), SUM(CASE WHEN upload_payload IS NULL OR upload_payload='' THEN 1 ELSE 0 END)
+            SELECT sync_state, COUNT(*),
+                   SUM(CASE
+                       WHEN present=1
+                            AND sync_state IN ('local_only','update_pending','delete_pending')
+                            AND (upload_payload IS NULL OR upload_payload='')
+                       THEN 1 ELSE 0
+                   END)
               FROM local_annotation_outbox
              GROUP BY sync_state
         ]])
@@ -1337,10 +1379,7 @@ function LibraryDB:offlineStatus(include_review)
         while row do
             local state = tostring(row[1])
             result.annotations[state] = tonumber(row[2]) or 0
-            if state == "local_only" or state == "update_pending" or state == "delete_pending"
-                or state == "replace_delete_pending" then
-                result.unlocated_annotations = (result.unlocated_annotations or 0) + (tonumber(row[3]) or 0)
-            end
+            result.unlocated_annotations = (result.unlocated_annotations or 0) + (tonumber(row[3]) or 0)
             row = annotation_stmt:step()
         end
         meta_stmt = db:prepare([[
@@ -1553,6 +1592,28 @@ end
 -- be used to trigger a blind retry.  The query only reads indexed queue
 -- columns and does not decode payloads, so the coordinator can call it before
 -- deciding whether a network probe is worthwhile.
+local ANNOTATION_OUTBOX_RUNNABLE_WHERE = [[
+    (
+        (
+            sync_state IN ('local_only', 'update_pending')
+            OR (sync_state='delete_pending' AND present=1)
+        )
+        AND upload_payload IS NOT NULL AND upload_payload<>''
+    )
+    OR (
+        (
+            (sync_state='delete_pending' AND present=0)
+            OR sync_state='replace_delete_pending'
+        )
+        AND remote_id<>''
+        AND (
+            remote_kind<>'thought'
+            OR (remote_payload IS NOT NULL AND remote_payload<>'')
+            OR (upload_payload IS NOT NULL AND upload_payload<>'')
+        )
+    )
+]]
+
 function LibraryDB:pendingOfflineBook(include_time, include_annotations)
     include_time = include_time ~= false
     include_annotations = include_annotations ~= false
@@ -1570,12 +1631,7 @@ function LibraryDB:pendingOfflineBook(include_time, include_annotations)
         queries[#queries + 1] = [[
             SELECT book_id, 1 AS work_order, updated_at AS item_order
               FROM local_annotation_outbox
-             WHERE sync_state IN (
-                    'local_only','update_pending','delete_pending',
-                    'replace_delete_pending'
-                  )
-               AND NOT (sync_state='delete_pending' AND present=0 AND remote_id='')
-               AND upload_payload IS NOT NULL AND upload_payload<>''
+             WHERE (]] .. ANNOTATION_OUTBOX_RUNNABLE_WHERE .. [[)
                AND (last_attempt_at=0 OR last_attempt_at<=strftime('%s','now')-60)
         ]]
     end
@@ -1742,7 +1798,8 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
             SELECT local_id, kind, payload, upload_payload, present,
                    sync_state, remote_id, remote_kind, created_at,
                    replacement_id, last_attempt_at, last_error, updated_at,
-                   replacement_kind, replacement_hash, reject_count
+                   replacement_kind, replacement_hash, reject_count,
+                   remote_payload, replacement_payload, reject_hash
               FROM local_annotation_outbox
              WHERE book_id=? AND document_path=?
         ]])
@@ -1764,6 +1821,9 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 replacement_kind = tostring(row[14] or ""),
                 replacement_hash = tostring(row[15] or ""),
                 reject_count = tonumber(row[16]) or 0,
+                remote_payload = tostring(row[17] or ""),
+                replacement_payload = tostring(row[18] or ""),
+                reject_hash = tostring(row[19] or ""),
             }
             row = stmt:step()
         end
@@ -1775,8 +1835,9 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
             INSERT INTO local_annotation_outbox
                 (local_id, book_id, document_path, kind, payload,
                  upload_payload, present, sync_state, remote_id, remote_kind,
-                 created_at, updated_at, last_error)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                 created_at, updated_at, last_error,
+                 last_attempt_at, reject_count, reject_hash)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, '')
             ON CONFLICT(local_id) DO UPDATE SET
                 book_id=excluded.book_id,
                 document_path=excluded.document_path,
@@ -1789,12 +1850,16 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 remote_kind=excluded.remote_kind,
                 updated_at=excluded.updated_at,
                 last_attempt_at=CASE
-                    WHEN excluded.sync_state <> local_annotation_outbox.sync_state THEN 0
+                    WHEN excluded.last_attempt_at = -1 THEN 0
                     ELSE local_annotation_outbox.last_attempt_at
                 END,
                 reject_count=CASE
-                    WHEN excluded.sync_state <> local_annotation_outbox.sync_state THEN 0
+                    WHEN excluded.reject_count = -1 THEN 0
                     ELSE local_annotation_outbox.reject_count
+                END,
+                reject_hash=CASE
+                    WHEN excluded.reject_count = -1 THEN ''
+                    ELSE local_annotation_outbox.reject_hash
                 END,
                 last_error=excluded.last_error
         ]])
@@ -1847,12 +1912,15 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 or state == "replace_delete_unknown"
                 or state == "unknown"
                 or state == "delete_unknown"
-                or (state == "rejected"
-                    and (not semantic_changed
-                        or (previous and previous.replacement_id ~= "")))
+                or (state == "rejected" and not semantic_changed)
             if previous and state ~= "local_bookmark" and not preserve_state then
                 if state == "rejected" and semantic_changed then
-                    state = remote_id ~= "" and "update_pending" or "local_only"
+                    if previous.replacement_id ~= "" then
+                        state = remote_id ~= "" and "replace_delete_pending"
+                            or "replace_delete_unknown"
+                    else
+                        state = remote_id ~= "" and "update_pending" or "local_only"
+                    end
                 elseif remote_id ~= "" and remote_kind ~= ""
                     and remote_kind ~= annotation.kind then
                     state = "delete_pending"
@@ -1869,10 +1937,17 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 end
             end
             -- Distinguish "not re-resolved during a partial capture" from an
-            -- explicit localization failure on a mutable row so stale upload
-            -- coordinates are invalidated instead of re-uploaded.
+            -- explicit localization failure. Because remote_payload and
+            -- replacement_payload are stored separately, upload_payload belongs
+            -- strictly to the current local selection and must be invalidated
+            -- even while an older request is inflight or replace_delete_pending.
             local clear_upload = annotation.upload_error ~= nil
-                and (state == "local_only" or state == "update_pending"
+                and state ~= "local_bookmark"
+                and (semantic_changed
+                    or state == "local_only"
+                    or state == "update_pending"
+                    or state == "inflight"
+                    or state == "replace_delete_pending"
                     or (state == "delete_pending" and remote_id ~= ""
                         and remote_kind ~= annotation.kind))
             local stored_upload = upload_payload
@@ -1901,11 +1976,17 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 and stored_upload == previous_upload and previous.present then
                 row_updated_at = previous.updated_at
             end
+            local state_changed = previous ~= nil and state ~= previous.sync_state
+            local reset_attempt = (state_changed or (semantic_changed and not page_bookmark))
+                and state ~= "inflight"
+            local reset_reject = state_changed or (semantic_changed and not page_bookmark)
             upsert:reset():bind(
                 local_id, book_id, document_path, annotation.kind,
                 item_payload, stored_upload, state, remote_id, remote_kind,
                 previous and previous.created_at or now, row_updated_at,
-                tostring(last_error or "")
+                tostring(last_error or ""),
+                reset_attempt and -1 or 0,
+                reset_reject and -1 or 0
             ):step()
             seen[local_id] = true
         end
@@ -1924,7 +2005,14 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
         local update_missing = db:prepare([[
             UPDATE local_annotation_outbox
                SET present=0, sync_state=?, updated_at=?,
-                   last_attempt_at=0, reject_count=0
+                   last_attempt_at=0, reject_count=0, reject_hash=''
+             WHERE local_id=?
+        ]])
+        local update_missing_with_error = db:prepare([[
+            UPDATE local_annotation_outbox
+               SET present=0, sync_state=?, updated_at=?,
+                   last_attempt_at=0, reject_count=0, reject_hash='',
+                   last_error=?
              WHERE local_id=?
         ]])
         local delete_local = db:prepare([[
@@ -1942,10 +2030,19 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                     or (prev_state == "rejected" and not previous.present)
                     or (prev_state == "delete_pending" and not previous.present) then
                     keep_absent_state:reset():bind(local_id):step()
+                elseif previous.replacement_id ~= "" then
+                    local next_state = previous.remote_id ~= ""
+                        and "replace_delete_pending" or "replace_delete_unknown"
+                    update_missing:reset():bind(next_state, now, local_id):step()
                 elseif prev_state == "unknown" then
                     update_missing:reset():bind("delete_unknown", now, local_id):step()
                 elseif previous.remote_id == "" then
                     delete_local:reset():bind(local_id):step()
+                elseif previous.remote_kind == "thought"
+                    and previous.remote_payload == ""
+                    and (previous.upload_payload == nil or previous.upload_payload == "") then
+                    update_missing_with_error:reset():bind(
+                        "delete_unknown", now, "missing_remote_payload", local_id):step()
                 else
                     update_missing:reset():bind("delete_pending", now, local_id):step()
                 end
@@ -1954,6 +2051,7 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
         close_statement(mark_inflight_absent)
         close_statement(keep_absent_state)
         close_statement(update_missing)
+        close_statement(update_missing_with_error)
         close_statement(delete_local)
         db:exec("COMMIT")
         transaction_open = false
@@ -1996,6 +2094,9 @@ local function annotation_outbox_row(row)
     if not row then return nil end
     local kind = tostring(row[4])
     local annotation = decode(row[5]) or {}
+    local upload_raw = row[6] and tostring(row[6]) or ""
+    local remote_payload_raw = row[20] and tostring(row[20]) or ""
+    local replacement_payload_raw = row[21] and tostring(row[21]) or ""
     return {
         local_id = tostring(row[1]),
         book_id = tostring(row[2]),
@@ -2003,7 +2104,8 @@ local function annotation_outbox_row(row)
         kind = kind,
         annotation = annotation,
         content_hash = annotation_content_hash(kind, annotation),
-        upload = decode(row[6]),
+        upload = decode(upload_raw),
+        upload_raw = upload_raw,
         present = tonumber(row[7]) == 1,
         sync_state = tostring(row[8]),
         remote_id = tostring(row[9] or ""),
@@ -2017,6 +2119,11 @@ local function annotation_outbox_row(row)
         replacement_kind = tostring(row[17] or ""),
         replacement_hash = tostring(row[18] or ""),
         reject_count = tonumber(row[19]) or 0,
+        remote_payload = decode(remote_payload_raw),
+        remote_payload_raw = remote_payload_raw,
+        replacement_payload = decode(replacement_payload_raw),
+        replacement_payload_raw = replacement_payload_raw,
+        reject_hash = tostring(row[22] or ""),
     }
 end
 
@@ -2024,7 +2131,8 @@ local ANNOTATION_OUTBOX_COLUMNS = [[
     local_id, book_id, document_path, kind, payload, upload_payload,
     present, sync_state, remote_id, remote_kind, replacement_id,
     updated_at, last_attempt_at, last_error, claim_token, claimed_at,
-    replacement_kind, replacement_hash, reject_count
+    replacement_kind, replacement_hash, reject_count,
+    remote_payload, replacement_payload, reject_hash
 ]]
 
 function LibraryDB:nextLocalAnnotationWork()
@@ -2035,12 +2143,7 @@ function LibraryDB:nextLocalAnnotationWork()
     local ok, err = pcall(function()
         stmt = db:prepare("SELECT " .. ANNOTATION_OUTBOX_COLUMNS .. [[
             FROM local_annotation_outbox
-            WHERE sync_state IN (
-                'local_only','update_pending','delete_pending',
-                'replace_delete_pending'
-            )
-              AND NOT (sync_state='delete_pending' AND present=0 AND remote_id='')
-              AND upload_payload IS NOT NULL AND upload_payload<>''
+            WHERE (]] .. ANNOTATION_OUTBOX_RUNNABLE_WHERE .. [[)
               AND (last_attempt_at=0 OR last_attempt_at<=?)
             ORDER BY updated_at, local_id LIMIT 1
         ]])
@@ -2067,12 +2170,7 @@ function LibraryDB:claimLocalAnnotationWork(owner, book_id)
         transaction_open = true
         stmt = db:prepare("SELECT " .. ANNOTATION_OUTBOX_COLUMNS .. [[
             FROM local_annotation_outbox
-            WHERE sync_state IN (
-                'local_only','update_pending','delete_pending',
-                'replace_delete_pending'
-            )
-              AND NOT (sync_state='delete_pending' AND present=0 AND remote_id='')
-              AND upload_payload IS NOT NULL AND upload_payload<>''
+            WHERE (]] .. ANNOTATION_OUTBOX_RUNNABLE_WHERE .. [[)
               AND (last_attempt_at=0 OR last_attempt_at<=?)
               AND (?='' OR book_id=?)
             ORDER BY updated_at, local_id LIMIT 1
@@ -2141,6 +2239,8 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
     local write_stmt
     local transaction_open = false
     local updated = false
+    local final_state = nil
+    local superseded = false
     local ok, err = pcall(function()
         db:exec("BEGIN IMMEDIATE")
         transaction_open = true
@@ -2166,18 +2266,48 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
         if remote_id == nil then remote_id = current.remote_id end
         local remote_kind = patch.remote_kind
         if remote_kind == nil then remote_kind = current.remote_kind end
+        local remote_payload = patch.remote_payload
+        if remote_payload == nil then remote_payload = current.remote_payload_raw end
         local replacement_id = patch.replacement_id
         if replacement_id == nil then replacement_id = current.replacement_id end
         local replacement_kind = patch.replacement_kind
         if replacement_kind == nil then replacement_kind = current.replacement_kind end
         local replacement_hash = patch.replacement_hash
         if replacement_hash == nil then replacement_hash = current.replacement_hash end
+        local replacement_payload = patch.replacement_payload
+        if replacement_payload == nil then
+            replacement_payload = current.replacement_payload_raw
+        end
         local reject_count = patch.reject_count
         if reject_count == nil then reject_count = current.reject_count end
+        local reject_hash = patch.reject_hash
+        if reject_hash == nil then reject_hash = current.reject_hash end
+        local last_error = patch.last_error
+        if last_error == nil then last_error = "" end
         local present = patch.present
         if present == nil then present = current.present end
         local should_delete = patch.delete == true
         local attempt_at = tonumber(patch.last_attempt_at) or os.time()
+        -- Never drop a row that still tracks a second live cloud object.
+        if should_delete and replacement_id ~= "" then
+            should_delete = false
+            remote_id = replacement_id
+            remote_kind = replacement_kind
+            remote_payload = replacement_payload ~= "" and replacement_payload or remote_payload
+            replacement_id = ""
+            replacement_kind = ""
+            replacement_hash = ""
+            replacement_payload = ""
+            reject_count = 0
+            reject_hash = ""
+            attempt_at = 0
+            if remote_kind == "" then
+                state = present and "unknown" or "delete_unknown"
+                last_error = "legacy_replacement_unverified"
+            else
+                state = present and "update_pending" or "delete_pending"
+            end
+        end
         if claim then
             local submitted_hash = patch.submitted_hash or claim.content_hash
             local content_changed = (submitted_hash ~= nil and submitted_hash ~= ""
@@ -2189,10 +2319,13 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
                 state = "local_only"
                 remote_id = ""
                 remote_kind = ""
+                remote_payload = ""
                 replacement_id = ""
                 replacement_kind = ""
                 replacement_hash = ""
+                replacement_payload = ""
                 reject_count = 0
+                reject_hash = ""
                 attempt_at = 0
             elseif not should_delete and not present then
                 -- Deleted locally while the worker request was inflight.
@@ -2200,18 +2333,44 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
                     if remote_id ~= "" then
                         state = "delete_pending"
                         reject_count = 0
+                        reject_hash = ""
                         attempt_at = 0
                     else
                         should_delete = true
                     end
                 elseif state == "unknown" then
                     state = "delete_unknown"
-                elseif state == "local_only" and remote_id == "" then
+                elseif state == "local_only" and remote_id == "" and replacement_id == "" then
                     should_delete = true
                 elseif state == "update_pending" and remote_id ~= "" then
-                    state = "delete_pending"
+                    state = replacement_id ~= "" and "replace_delete_pending"
+                        or "delete_pending"
                     reject_count = 0
+                    reject_hash = ""
                     attempt_at = 0
+                elseif state == "rejected" and claim.present then
+                    -- The user deleted this annotation while its create/update
+                    -- was inflight and then rejected. Do not leave an uncreated
+                    -- item in review; schedule remote deletion if one exists.
+                    if replacement_id ~= "" then
+                        if claim.original_state ~= "replace_delete_pending" then
+                            state = remote_id ~= "" and "replace_delete_pending"
+                                or "replace_delete_unknown"
+                            reject_count = 0
+                            reject_hash = ""
+                            attempt_at = 0
+                            superseded = true
+                        end
+                    elseif remote_id == "" then
+                        should_delete = true
+                        superseded = true
+                    else
+                        state = "delete_pending"
+                        reject_count = 0
+                        reject_hash = ""
+                        attempt_at = 0
+                        superseded = true
+                    end
                 end
             elseif not should_delete and present and state == "synced"
                 and content_changed then
@@ -2220,7 +2379,30 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
                 -- immediately schedule replacement for the newest local version.
                 state = "update_pending"
                 reject_count = 0
+                reject_hash = ""
                 attempt_at = 0
+                if current.upload_raw == "" then
+                    last_error = current.last_error ~= "" and current.last_error
+                        or "position_pending"
+                end
+            elseif not should_delete and present and patch.rejected_attempt == true
+                and content_changed
+                and claim.original_state ~= "replace_delete_pending"
+                and claim.present then
+                -- A rejection receipt for an older content version arrived
+                -- after the user had already edited the annotation. Re-queue
+                -- the newest local version with a clean retry budget.
+                state = remote_id ~= "" and "update_pending" or "local_only"
+                reject_count = 0
+                reject_hash = ""
+                attempt_at = 0
+                superseded = true
+                if current.upload_raw == "" then
+                    last_error = current.last_error ~= "" and current.last_error
+                        or "position_pending"
+                else
+                    last_error = ""
+                end
             end
         end
         if should_delete then
@@ -2239,13 +2421,15 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
             close_statement(write_stmt)
             write_stmt = nil
             updated = changed_rows(db) == 1
+            if updated then final_state = "deleted" end
         else
             local sql = [[
                 UPDATE local_annotation_outbox
                    SET present=?, sync_state=?, remote_id=?, remote_kind=?,
-                       replacement_id=?, replacement_kind=?, replacement_hash=?,
-                       reject_count=?, last_attempt_at=?, last_error=?,
-                       claim_token='', claimed_at=0
+                       remote_payload=?, replacement_id=?, replacement_kind=?,
+                       replacement_hash=?, replacement_payload=?,
+                       reject_count=?, reject_hash=?, last_attempt_at=?,
+                       last_error=?, claim_token='', claimed_at=0
                  WHERE local_id=?
             ]]
             if claim then
@@ -2257,12 +2441,15 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
                     present and 1 or 0,
                     tostring(state), tostring(remote_id or ""),
                     tostring(remote_kind or ""),
+                    tostring(remote_payload or ""),
                     tostring(replacement_id or ""),
                     tostring(replacement_kind or ""),
                     tostring(replacement_hash or ""),
+                    tostring(replacement_payload or ""),
                     tonumber(reject_count) or 0,
+                    tostring(reject_hash or ""),
                     attempt_at,
-                    tostring(patch.last_error or ""), current.local_id,
+                    tostring(last_error or ""), current.local_id,
                     claim.claim_token
                 ):step()
             else
@@ -2270,17 +2457,21 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
                     present and 1 or 0,
                     tostring(state), tostring(remote_id or ""),
                     tostring(remote_kind or ""),
+                    tostring(remote_payload or ""),
                     tostring(replacement_id or ""),
                     tostring(replacement_kind or ""),
                     tostring(replacement_hash or ""),
+                    tostring(replacement_payload or ""),
                     tonumber(reject_count) or 0,
+                    tostring(reject_hash or ""),
                     attempt_at,
-                    tostring(patch.last_error or ""), current.local_id
+                    tostring(last_error or ""), current.local_id
                 ):step()
             end
             close_statement(write_stmt)
             write_stmt = nil
             updated = changed_rows(db) == 1
+            if updated then final_state = tostring(state) end
         end
         db:exec("COMMIT")
         transaction_open = false
@@ -2291,7 +2482,7 @@ function LibraryDB:updateLocalAnnotationWork(local_id, patch)
     pcall(function() db:close() end)
     if not ok then logger.warn("library_db annotation outbox update failed:", err)
     elseif updated then status_changed(self) end
-    return ok and updated
+    return ok and updated, final_state, superseded
 end
 
 function LibraryDB:localAnnotationStatus()
@@ -2313,6 +2504,76 @@ function LibraryDB:localAnnotationStatus()
     close_statement(stmt)
     pcall(function() db:close() end)
     return ok and counts or {}
+end
+
+local function truncate_utf8(value, max_chars)
+    value = tostring(value or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if value == "" then return "" end
+    local count, cut = 0, nil
+    for pos in value:gmatch("()[%z\1-\127\194-\244][\128-\191]*") do
+        count = count + 1
+        if count > max_chars then
+            cut = pos - 1
+            break
+        end
+    end
+    if not cut then return value end
+    return value:sub(1, cut) .. "…"
+end
+
+local function safe_annotation_reason(value, state)
+    value = tostring(value or "")
+    if value:match("^[%w_%-]+$") and #value <= 48 then
+        return value
+    end
+    return state == "rejected" and "rejected" or "unknown"
+end
+
+function LibraryDB:listAnnotationReview()
+    local db = self:open()
+    if not db then return {} end
+    local stmt
+    local items = {}
+    local ok, err = pcall(function()
+        stmt = db:prepare([[
+            SELECT local_id, book_id, document_path, kind, payload,
+                   present, sync_state, remote_id, replacement_id,
+                   last_error, updated_at
+              FROM local_annotation_outbox
+             WHERE sync_state IN (
+                 'rejected', 'unknown', 'delete_unknown',
+                 'replace_delete_unknown'
+             )
+             ORDER BY updated_at DESC, book_id, local_id
+        ]])
+        local row = stmt:reset():step()
+        while row do
+            local state = tostring(row[7])
+            local parsed = decode(row[5]) or {}
+            items[#items + 1] = {
+                local_id = tostring(row[1]),
+                book_id = tostring(row[2]),
+                document_path = tostring(row[3]),
+                kind = tostring(row[4]),
+                present = tonumber(row[6]) == 1,
+                sync_state = state,
+                remote_id = tostring(row[8] or ""),
+                replacement_id = tostring(row[9] or ""),
+                reason = safe_annotation_reason(row[10], state),
+                updated_at = tonumber(row[11]) or 0,
+                text = truncate_utf8(parsed.text, 48),
+                note = truncate_utf8(parsed.note, 48),
+            }
+            row = stmt:step()
+        end
+    end)
+    close_statement(stmt)
+    pcall(function() db:close() end)
+    if not ok then
+        logger.warn("library_db annotation review query failed:", err)
+        return {}
+    end
+    return items
 end
 
 -- List annotations that are meant to upload but still lack verified WeRead
