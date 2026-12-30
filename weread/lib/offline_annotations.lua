@@ -568,7 +568,9 @@ local function perform(client, row)
     if row.sync_state == "replace_delete_pending"
         or (row.sync_state == "delete_pending"
             and tostring(row.replacement_id or "") ~= "") then
-        if tostring(row.remote_id or "") == "" or not delete_payload then
+        if tostring(row.remote_id or "") == ""
+            or tostring(row.remote_kind or "") == ""
+            or not delete_payload then
             return {
                 action = "replace_delete",
                 accepted = false,
@@ -596,7 +598,18 @@ local function perform(client, row)
     local replacing = row.sync_state == "update_pending"
         or (row.sync_state == "delete_pending" and row.present)
     if replacing then
-        if row.remote_id ~= "" and row.remote_kind == "thought" and not delete_payload then
+        -- Never issue a replacement delete when remote_id is empty.
+        if tostring(row.remote_id or "") == "" then
+            local remote_id, reason = create_annotation(client, row)
+            return {
+                action = "create",
+                accepted = remote_id ~= nil,
+                remote_id = remote_id and tostring(remote_id) or nil,
+                reason = reason,
+            }
+        end
+        if tostring(row.remote_kind or "") == ""
+            or (row.remote_kind == "thought" and not delete_payload) then
             return { action = "replace_create", reason = "unknown" }
         end
         local replacement_id, create_reason = create_annotation(client, row)
@@ -624,7 +637,9 @@ local function perform(client, row)
         }
     end
     if row.sync_state == "delete_pending" then
-        if tostring(row.remote_id or "") == "" or not delete_payload then
+        if tostring(row.remote_id or "") == ""
+            or tostring(row.remote_kind or "") == ""
+            or not delete_payload then
             return { action = "delete", accepted = false, reason = "unknown" }
         end
         local removed, reason = remove_annotation(

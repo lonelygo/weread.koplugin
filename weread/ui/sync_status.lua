@@ -571,8 +571,64 @@ local annotation_review_reasons = {
     legacy_missing_remote_id = "Older sync record is missing its WeRead ID.",
     legacy_replacement_unverified = "Older replacement could not be verified automatically.",
     legacy_remote_payload_unverified = "Older edited note is missing historical WeRead deletion coordinates.",
+    legacy_split_ambiguous = "Older resize records could not be paired automatically.",
     missing_remote_payload = "Stored WeRead coordinates for remote deletion are missing.",
+    remote_id_unknown = "The WeRead cloud ID for this annotation is unknown.",
+    unlinked_remote_modified = "This annotation was changed after an unlinked cloud confirmation or ignore.",
 }
+
+local function annotationOperationInfo(record)
+    local reason = tostring(record.reason or "")
+    local state = tostring(record.sync_state or "")
+    local present = record.present ~= false
+    local has_remote = tostring(record.remote_id or "") ~= ""
+    local has_replacement = tostring(record.replacement_id or "") ~= ""
+    if reason == "legacy_remote_payload_unverified"
+        or reason == "legacy_replacement_unverified"
+        or reason == "legacy_split_ambiguous"
+        or reason == "legacy_missing_remote_id" then
+        local retry_label = has_replacement and _("Retry removing old version")
+            or (not present and _("Retry delete"))
+            or _("Retry upload")
+        return {
+            action_label = _("Historical record needs verification"),
+            retry_label = retry_label,
+            retry_warning = _("Retry syncing this historical record with WeRead now? Check WeRead first before continuing."),
+        }
+    end
+    if state == "replace_delete_unknown" or has_replacement then
+        return {
+            action_label = _("Waiting to remove previous cloud version"),
+            retry_label = _("Retry removing old version"),
+            retry_warning = _("Retry deleting the previous version in WeRead? Continue only after checking whether the older copy still exists."),
+        }
+    end
+    if state == "delete_unknown" or not present then
+        return {
+            action_label = has_remote
+                and _("Waiting to delete cloud annotation")
+                or _("Local deletion could not be linked to a WeRead ID"),
+            retry_label = _("Retry delete"),
+            retry_warning = _("Retry deleting this annotation in WeRead now? Continue only after checking WeRead."),
+        }
+    end
+    if has_remote then
+        return {
+            action_label = state == "rejected"
+                and _("Updating cloud annotation failed")
+                or _("Update result unconfirmed"),
+            retry_label = _("Retry update"),
+            retry_warning = _("Retry uploading the updated annotation to WeRead now? Check WeRead first to avoid duplicates."),
+        }
+    end
+    return {
+        action_label = state == "rejected"
+            and _("Uploading new annotation failed")
+            or _("Upload result unconfirmed"),
+        retry_label = _("Retry upload"),
+        retry_warning = _("Retry uploading this annotation to WeRead now? Check WeRead first to avoid duplicates."),
+    }
+end
 
 local function annotationReviewSummary(record)
     local label = record.sync_state == "rejected"
@@ -589,11 +645,13 @@ end
 local function annotationReviewDetail(record, index, total)
     local status_label = record.sync_state == "rejected"
         and _("Rejected annotation") or _("Unconfirmed annotation")
+    local op = annotationOperationInfo(record)
     local reason = _(annotation_review_reasons[record.reason] or record.reason or "unknown")
     local lines = {
         T(_("Record %1 of %2"), index, total),
         T(_("Book: %1"), record.title or record.book_id),
         T(_("Status: %1"), status_label),
+        T(_("Pending action: %1"), op.action_label),
         T(_("Reason: %1"), reason),
     }
     if type(record.text) == "string" and record.text ~= "" then
@@ -606,25 +664,71 @@ local function annotationReviewDetail(record, index, total)
 end
 
 function M:showAnnotationReview(records, index)
+    local database_mode = records == nil and self.library_db
+        and type(self.library_db.annotationReviewPage) == "function"
     local status = SyncStatus.get(self)
-    local account_key = self.library_db and self.library_db:accountKey()
-    if records == nil then
-        if not status.available or not self.library_db
-            or type(self.library_db.listAnnotationReview) ~= "function" then
+    local account_key = database_mode and status.account_key
+        or (self.library_db and self.library_db:accountKey())
+    local titles = {}
+    local function attachTitle(item)
+        if not item then return nil end
+        local id = tostring(item.book_id or "")
+        if item.title and item.title ~= "" then
+            titles[id] = item.title
+            return item
+        end
+        if titles[id] == nil then
+            if status.available and SyncStatus.reviewRecord(self, status, item) then
+                titles[id] = item.title
+            else
+                titles[id] = id
+                item.title = id
+            end
+        else
+            item.title = titles[id]
+        end
+        return item
+    end
+    local record, total
+    local function loadPage(cursor, direction)
+        if not self.library_db or self.library_db:accountKey() ~= account_key then
+            return false
+        end
+        local selected, position, count = self.library_db:annotationReviewPage(
+            cursor, direction)
+        if not selected then return false end
+        attachTitle(selected)
+        record, index, total = selected, position, count
+        return true
+    end
+    if database_mode then
+        if not status.available or not loadPage(nil, "first") then
             self:showInfo(_("No annotation records need review."))
             return
         end
-        records = self.library_db:listAnnotationReview()
-        for _, item in ipairs(records) do
-            SyncStatus.reviewRecord(self, status, item)
+    else
+        if records == nil then
+            if not status.available or not self.library_db
+                or type(self.library_db.listAnnotationReview) ~= "function" then
+                self:showInfo(_("No annotation records need review."))
+                return
+            end
+            records = self.library_db:listAnnotationReview()
+            for _, item in ipairs(records) do
+                attachTitle(item)
+            end
         end
+        if type(records) ~= "table" or #records == 0 then
+            self:showInfo(_("No annotation records need review."))
+            return
+        end
+        index = math.max(1, math.min(tonumber(index) or 1, #records))
+        record, total = attachTitle(records[index]), #records
     end
-    if type(records) ~= "table" or #records == 0 then
+    if not record then
         self:showInfo(_("No annotation records need review."))
         return
     end
-    index = math.max(1, math.min(tonumber(index) or 1, #records))
-    local record = records[index]
     local UIManager = require("ui/uimanager")
     local dialog
     local body
@@ -637,14 +741,27 @@ function M:showAnnotationReview(records, index)
         self:showInfo(_("The record changed before it could be updated. Reopen sync status."))
         return true
     end
-    local function move(delta)
+    local function move(direction)
         if accountChanged() then return end
-        index = math.max(1, math.min(index + delta, #records))
-        record = records[index]
+        if database_mode then
+            local cursor = {
+                updated_at = record.updated_at,
+                book_id = record.book_id,
+                local_id = record.local_id,
+            }
+            if not loadPage(cursor, direction) then return end
+        elseif direction == "previous" then
+            index = math.max(1, index - 1)
+            record = attachTitle(records[index])
+        else
+            index = math.min(#records, index + 1)
+            record = attachTitle(records[index])
+        end
         render()
     end
     local function confirmAction(action)
         if accountChanged() then return end
+        local op = annotationOperationInfo(record)
         local snippet = (type(record.note) == "string" and record.note ~= "") and record.note
             or (type(record.text) == "string" and record.text ~= "") and record.text
             or tostring(record.local_id or "")
@@ -655,8 +772,8 @@ function M:showAnnotationReview(records, index)
             warning = header .. _("Mark this annotation as confirmed in WeRead without uploading or deleting again?")
             ok_text = _("Confirmed in WeRead")
         elseif action == "retry" then
-            warning = header .. _("Retry syncing this annotation with WeRead now? Continue only after checking WeRead to avoid duplicates.")
-            ok_text = _("Retry sync")
+            warning = header .. op.retry_warning
+            ok_text = op.retry_label
         else
             warning = header .. _("Remove this annotation from the review list without modifying WeRead? Your local copy stays on this device.")
             ok_text = _("Ignore")
@@ -680,6 +797,10 @@ function M:showAnnotationReview(records, index)
                 if not ok then
                     if err == "missing_remote_payload" then
                         self:showInfo(_("Stored WeRead coordinates for remote deletion are missing. Check this annotation in WeRead, then mark it confirmed or ignore it."))
+                    elseif err == "missing_remote_id" then
+                        self:showInfo(_("This annotation is missing its WeRead ID, so automatic deletion cannot run. Delete it in WeRead if present, then mark it confirmed or ignore it."))
+                    elseif err == "missing_remote_kind" then
+                        self:showInfo(_("The WeRead annotation type for this older record is unknown. Check it in WeRead, then mark it confirmed or ignore it."))
                     else
                         self:showInfo(_("The record changed before it could be updated. Reopen sync status."))
                     end
@@ -691,19 +812,35 @@ function M:showAnnotationReview(records, index)
                     self:syncOfflineNow()
                     return
                 end
-                table.remove(records, index)
-                if #records == 0 then
-                    UIManager:close(dialog)
-                    self:showInfo(_("No annotation records need review."))
+                if database_mode then
+                    local removed_cursor = {
+                        updated_at = record.updated_at,
+                        book_id = record.book_id,
+                        local_id = record.local_id,
+                    }
+                    if loadPage(removed_cursor, "next")
+                        or loadPage(removed_cursor, "previous") then
+                        render()
+                    else
+                        UIManager:close(dialog)
+                        self:showInfo(_("No annotation records need review."))
+                    end
                 else
-                    index = math.min(index, #records)
-                    record = records[index]
-                    render()
+                    table.remove(records, index)
+                    if #records == 0 then
+                        UIManager:close(dialog)
+                        self:showInfo(_("No annotation records need review."))
+                    else
+                        index = math.min(index, #records)
+                        record, total = attachTitle(records[index]), #records
+                        render()
+                    end
                 end
             end),
         }
         UIManager:show(confirm)
     end
+    local initial_op = annotationOperationInfo(record)
     dialog = require("ui/widget/buttondialog"):new{
         title = _("Annotation review"),
         use_info_style = false,
@@ -711,14 +848,14 @@ function M:showAnnotationReview(records, index)
         buttons = {
             {
                 { id = "previous", text = _("Previous"), enabled = index > 1,
-                    callback = function() move(-1) end },
-                { id = "next", text = _("Next"), enabled = index < #records,
-                    callback = function() move(1) end },
+                    callback = function() move("previous") end },
+                { id = "next", text = _("Next"), enabled = index < total,
+                    callback = function() move("next") end },
             },
             {
                 { id = "confirm", text = _("Confirmed in WeRead"),
                     callback = function() confirmAction("confirm") end },
-                { id = "retry", text = _("Retry sync"),
+                { id = "retry", text = initial_op.retry_label,
                     callback = function() confirmAction("retry") end },
             },
             {
@@ -729,15 +866,26 @@ function M:showAnnotationReview(records, index)
             },
         },
     }
-    body = addReviewText(dialog, annotationReviewDetail(record, index, #records))
+    body = addReviewText(dialog, annotationReviewDetail(record, index, total))
     render = function()
-        record = records[index]
-        body.text = annotationReviewDetail(record, index, #records)
+        if not database_mode then
+            record, total = attachTitle(records[index]), #records
+        end
+        local op = annotationOperationInfo(record)
+        body.text = annotationReviewDetail(record, index, total)
         body.text_widget:setText(body.text)
         body:resetScroll()
         body:updateScrollBar()
         dialog:getButtonById("previous"):enableDisable(index > 1)
-        dialog:getButtonById("next"):enableDisable(index < #records)
+        dialog:getButtonById("next"):enableDisable(index < total)
+        local retry_btn = dialog:getButtonById("retry")
+        if retry_btn then
+            if type(retry_btn.setText) == "function" then
+                retry_btn:setText(op.retry_label, retry_btn.width)
+            else
+                retry_btn.text = op.retry_label
+            end
+        end
         UIManager:setDirty(dialog, "ui")
     end
     render()
@@ -781,6 +929,11 @@ function M:showPendingSyncReview()
         end
         for _j, record in ipairs(book.review_annotations or {}) do
             lines[#lines + 1] = annotationReviewSummary(record)
+        end
+        local extra_reviews = (book.review_annotation_count or #(book.review_annotations or {}))
+            - #(book.review_annotations or {})
+        if extra_reviews > 0 then
+            lines[#lines + 1] = T(_("… and %1 more annotations to review in this book."), extra_reviews)
         end
     end
     if (status.unknown_annotations or 0) > 0 then

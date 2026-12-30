@@ -12,7 +12,7 @@ end
 
 local LibraryDB = {}
 LibraryDB.__index = LibraryDB
-local SCHEMA_VERSION = 9
+local SCHEMA_VERSION = 10
 local CST_OFFSET_SECONDS = 8 * 60 * 60
 -- Shared by every LibraryDB object in this KOReader process. Rows carrying a
 -- different token came from a crashed/restarted process and can be recovered
@@ -287,6 +287,61 @@ local function annotation_content_hash(kind, value)
     ):sub(1, 32)
 end
 
+-- Exact pre-v1.8.19 semantic hash (excluded only upload and upload_error).
+-- Used strictly during Schema v10 migration to convert unedited v1.8.18
+-- replacement_hash values without triggering a redundant delete-and-recreate.
+local function legacy_v18_annotation_semantic(value)
+    local result = {}
+    for key, item in pairs(type(value) == "table" and value or {}) do
+        if key ~= "upload" and key ~= "upload_error" then
+            result[key] = item
+        end
+    end
+    return result
+end
+
+local function legacy_v18_content_hash(kind, value)
+    return Crypto.sha256_hex(
+        tostring(kind or "") .. "\31" .. canonical(legacy_v18_annotation_semantic(value))
+    ):sub(1, 32)
+end
+
+local function annotation_doc_fragment(item)
+    if type(item) ~= "table" then return nil end
+    for _, key in ipairs({ "pos0", "pos1", "page", "xpointer" }) do
+        local v = item[key]
+        if type(v) == "string" then
+            local idx = v:match("/DocFragment%[(%d+)%]")
+            if idx then return idx end
+        end
+    end
+    return nil
+end
+
+local function legacy_split_positions_related(old_item, new_item)
+    if type(old_item) ~= "table" or type(new_item) ~= "table" then return false end
+    local old_df = annotation_doc_fragment(old_item)
+    local new_df = annotation_doc_fragment(new_item)
+    if old_df and new_df then
+        return old_df == new_df
+    end
+    if old_item.pos0 ~= nil and old_item.pos0 == new_item.pos0 then return true end
+    if old_item.pos1 ~= nil and old_item.pos1 == new_item.pos1 then return true end
+    if old_item.page ~= nil and tostring(old_item.page) ~= ""
+        and old_item.page == new_item.page then return true end
+    if old_item.xpointer ~= nil and tostring(old_item.xpointer) ~= ""
+        and old_item.xpointer == new_item.xpointer then return true end
+    local old_text = tostring(old_item.text or "")
+    local new_text = tostring(new_item.text or "")
+    if old_text ~= "" and new_text ~= ""
+        and (old_text:find(new_text, 1, true) or new_text:find(old_text, 1, true)) then
+        return true
+    end
+    local old_note = tostring(old_item.note or "")
+    local new_note = tostring(new_item.note or "")
+    return old_note ~= "" and old_note == new_note
+end
+
 local function annotation_explicit_id(item)
     if type(item) ~= "table" then return nil end
     for _, key in ipairs({ "id", "uuid", "annotation_id", "annotationId" }) do
@@ -298,7 +353,8 @@ local function annotation_explicit_id(item)
     return nil
 end
 
-local function repair_legacy_annotation_outbox(db)
+local function repair_legacy_annotation_outbox(db, from_version)
+    from_version = tonumber(from_version) or 0
     addMissingColumns(db, "local_annotation_outbox", {
         remote_payload = "TEXT NOT NULL DEFAULT ''",
         remote_content_hash = "TEXT NOT NULL DEFAULT ''",
@@ -308,6 +364,211 @@ local function repair_legacy_annotation_outbox(db)
         reject_count = "INTEGER NOT NULL DEFAULT 0",
         reject_hash = "TEXT NOT NULL DEFAULT ''",
     })
+    db:exec([[
+        CREATE INDEX IF NOT EXISTS local_annotation_review_order
+            ON local_annotation_outbox(sync_state, updated_at DESC, book_id, local_id)
+    ]])
+    if from_version < 10 then
+        -- Convert pre-v1.8.19 replacement_hash values computed with the older
+        -- full-table hash so unedited in-progress replacements finish cleanly
+        -- without triggering a duplicate create-and-delete.
+        local hash_stmt = db:prepare([[
+            SELECT local_id, kind, payload, replacement_kind, replacement_hash
+              FROM local_annotation_outbox
+             WHERE replacement_id<>'' AND replacement_hash<>''
+        ]])
+        local hash_update = db:prepare([[
+            UPDATE local_annotation_outbox SET replacement_hash=? WHERE local_id=?
+        ]])
+        local hrow = hash_stmt:reset():step()
+        while hrow do
+            local parsed = decode(hrow[3])
+            local r_kind = tostring(hrow[4] or "")
+            local r_hash = tostring(hrow[5] or "")
+            local effective_kind = r_kind ~= "" and r_kind or tostring(hrow[2])
+            if parsed and r_hash ~= "" then
+                local new_hash = annotation_content_hash(effective_kind, parsed)
+                if r_hash ~= new_hash
+                    and r_hash == legacy_v18_content_hash(effective_kind, parsed) then
+                    hash_update:reset():bind(new_hash, tostring(hrow[1])):step()
+                end
+            end
+            hrow = hash_stmt:step()
+        end
+        close_statement(hash_stmt)
+        close_statement(hash_update)
+
+        -- Re-pair native KOReader highlight resizes that v1.8.18 (or earlier)
+        -- saved as two separate rows (old delete_pending + new local_only /
+        -- local_existing sharing book_id, document_path, and datetime). Merge
+        -- unambiguous 1-to-1 pairs into a single replacement row so the old
+        -- cloud copy is never deleted before the resized version is created;
+        -- quarantine ambiguous multi-matches instead of deleting blindly.
+        local old_groups, new_groups = {}, {}
+        local split_stmt = db:prepare([[
+            SELECT local_id, book_id, document_path, kind, payload, present,
+                   sync_state, remote_id, remote_kind, remote_payload,
+                   remote_content_hash, upload_payload, last_error
+              FROM local_annotation_outbox
+             WHERE replacement_id=''
+               AND (
+                   (present=0 AND sync_state='delete_pending' AND remote_id<>'')
+                   OR (present=1 AND sync_state IN ('local_only', 'local_existing')
+                       AND remote_id='')
+               )
+        ]])
+        local srow = split_stmt:reset():step()
+        while srow do
+            local parsed = decode(srow[5])
+            local dt = type(parsed) == "table" and not annotation_explicit_id(parsed)
+                and tostring(parsed.datetime or "") or ""
+            if dt ~= "" then
+                local group_key = table.concat({
+                    tostring(srow[2]), tostring(srow[3]), dt,
+                }, "\31")
+                local entry = {
+                    local_id = tostring(srow[1]),
+                    kind = tostring(srow[4]),
+                    parsed = parsed,
+                    present = tonumber(srow[6]) == 1,
+                    sync_state = tostring(srow[7]),
+                    remote_id = tostring(srow[8] or ""),
+                    remote_kind = tostring(srow[9] or ""),
+                    remote_payload = tostring(srow[10] or ""),
+                    remote_content_hash = tostring(srow[11] or ""),
+                    upload_payload = tostring(srow[12] or ""),
+                    last_error = tostring(srow[13] or ""),
+                }
+                if not entry.present then
+                    old_groups[group_key] = old_groups[group_key] or {}
+                    old_groups[group_key][#old_groups[group_key] + 1] = entry
+                else
+                    new_groups[group_key] = new_groups[group_key] or {}
+                    new_groups[group_key][#new_groups[group_key] + 1] = entry
+                end
+            end
+            srow = split_stmt:step()
+        end
+        close_statement(split_stmt)
+
+        local merge_update = db:prepare([[
+            UPDATE local_annotation_outbox
+               SET sync_state=?, remote_id=?, remote_kind=?, remote_payload=?,
+                   remote_content_hash=?, last_error=?,
+                   reject_count=0, reject_hash='', last_attempt_at=0,
+                   claim_token='', claimed_at=0
+             WHERE local_id=?
+        ]])
+        local merge_delete = db:prepare([[
+            DELETE FROM local_annotation_outbox WHERE local_id=?
+        ]])
+        local split_quarantine = db:prepare([[
+            UPDATE local_annotation_outbox
+               SET sync_state='delete_unknown',
+                   last_error='legacy_split_ambiguous',
+                   claim_token='', claimed_at=0
+             WHERE local_id=?
+        ]])
+        for group_key, olds in pairs(old_groups) do
+            local news = new_groups[group_key]
+            if news and #news > 0 then
+                if #olds == 1 and #news == 1
+                    and legacy_split_positions_related(olds[1].parsed, news[1].parsed) then
+                    local old_e, new_e = olds[1], news[1]
+                    local r_payload = old_e.remote_payload
+                    if r_payload == "" and old_e.upload_payload ~= "" then
+                        r_payload = old_e.upload_payload
+                    end
+                    local r_hash = old_e.remote_content_hash
+                    if r_hash == "" then
+                        r_hash = annotation_content_hash(old_e.kind, old_e.parsed)
+                    end
+                    local next_state, next_err
+                    if old_e.remote_kind == "thought" and r_payload == "" then
+                        next_state = "unknown"
+                        next_err = "legacy_remote_payload_unverified"
+                    elseif old_e.remote_kind ~= "" and old_e.remote_kind ~= new_e.kind then
+                        next_state = "delete_pending"
+                        next_err = new_e.last_error
+                    else
+                        next_state = "update_pending"
+                        next_err = new_e.last_error
+                    end
+                    merge_update:reset():bind(
+                        next_state, old_e.remote_id, old_e.remote_kind,
+                        r_payload, r_hash, tostring(next_err or ""), new_e.local_id
+                    ):step()
+                    merge_delete:reset():bind(old_e.local_id):step()
+                else
+                    for _, old_e in ipairs(olds) do
+                        split_quarantine:reset():bind(old_e.local_id):step()
+                    end
+                end
+            end
+        end
+        close_statement(merge_update)
+        close_statement(merge_delete)
+        close_statement(split_quarantine)
+
+        -- Schema v8 (v1.8.18) unconditionally copied upload_payload into
+        -- remote_payload and replacement_payload even on pre-v1.8.18 modified
+        -- thoughts. Clear those unverified copies when upgrading from v8/v9
+        -- (rows created in v1.8.19+ or merged above carry remote_content_hash).
+        if from_version >= 8 then
+            db:exec([[
+                UPDATE local_annotation_outbox
+                   SET remote_payload=''
+                 WHERE remote_id<>'' AND remote_kind='thought'
+                   AND remote_content_hash=''
+                   AND remote_payload<>'' AND remote_payload=upload_payload
+                   AND sync_state IN ('update_pending', 'delete_pending')
+            ]])
+            local v8_rep_stmt = db:prepare([[
+                SELECT local_id, kind, payload, upload_payload,
+                       remote_kind, remote_payload,
+                       replacement_kind, replacement_hash, replacement_payload
+                  FROM local_annotation_outbox
+                 WHERE replacement_id<>'' AND remote_content_hash=''
+                   AND sync_state='replace_delete_pending'
+            ]])
+            local v8_rep_clear = db:prepare([[
+                UPDATE local_annotation_outbox
+                   SET remote_payload=?, replacement_payload=?
+                 WHERE local_id=?
+            ]])
+            local v8_row = v8_rep_stmt:reset():step()
+            while v8_row do
+                local parsed = decode(v8_row[3])
+                local cur_hash = parsed
+                    and annotation_content_hash(tostring(v8_row[2]), parsed) or ""
+                local r_hash = tostring(v8_row[8] or "")
+                if r_hash == "" or r_hash ~= cur_hash then
+                    local upload_raw = tostring(v8_row[4] or "")
+                    local rem_payload = tostring(v8_row[6] or "")
+                    local rep_payload = tostring(v8_row[9] or "")
+                    local changed = false
+                    if tostring(v8_row[5] or "") == "thought"
+                        and rem_payload ~= "" and rem_payload == upload_raw then
+                        rem_payload = ""
+                        changed = true
+                    end
+                    if tostring(v8_row[7] or "") == "thought"
+                        and rep_payload ~= "" and rep_payload == upload_raw then
+                        rep_payload = ""
+                        changed = true
+                    end
+                    if changed then
+                        v8_rep_clear:reset():bind(
+                            rem_payload, rep_payload, tostring(v8_row[1])
+                        ):step()
+                    end
+                end
+                v8_row = v8_rep_stmt:step()
+            end
+            close_statement(v8_rep_stmt)
+            close_statement(v8_rep_clear)
+        end
+    end
     -- Backfill remote_payload only when upload_payload provably reflects the
     -- confirmed remote item (synced rows, or bookmarks whose removeBookmark
     -- endpoint only requires bookmarkId). Never copy an edited thought's new
@@ -453,7 +714,7 @@ function LibraryDB:open()
         ]])
         db:exec("CREATE INDEX IF NOT EXISTS read_interval_end ON read_time_intervals(reading_day, book_id, ended_at)")
         if version >= 5 then
-            repair_legacy_annotation_outbox(db)
+            repair_legacy_annotation_outbox(db, version)
             db:exec("PRAGMA user_version=" .. SCHEMA_VERSION)
             db:exec("COMMIT")
             return
@@ -584,7 +845,7 @@ function LibraryDB:open()
             claim_token = "TEXT NOT NULL DEFAULT ''", claimed_at = "INTEGER NOT NULL DEFAULT 0",
             replacement_id = "TEXT NOT NULL DEFAULT ''",
         })
-        repair_legacy_annotation_outbox(db)
+        repair_legacy_annotation_outbox(db, version)
         -- KOReader page bookmarks are local navigation markers. Older builds
         -- classified them as uploadable annotations even though they have no
         -- selected range and can never satisfy WeRead's highlight contract.
@@ -1722,8 +1983,13 @@ local ANNOTATION_OUTBOX_RUNNABLE_WHERE = [[
         )
         AND upload_payload IS NOT NULL AND upload_payload<>''
         AND (
-            remote_id='' OR remote_kind<>'thought'
-            OR (remote_payload IS NOT NULL AND remote_payload<>'')
+            remote_id='' OR (
+                remote_kind<>''
+                AND (
+                    remote_kind<>'thought'
+                    OR (remote_payload IS NOT NULL AND remote_payload<>'')
+                )
+            )
         )
     )
     OR (
@@ -1732,6 +1998,7 @@ local ANNOTATION_OUTBOX_RUNNABLE_WHERE = [[
             OR sync_state='replace_delete_pending'
         )
         AND remote_id<>''
+        AND remote_kind<>''
         AND (
             remote_kind<>'thought'
             OR (remote_payload IS NOT NULL AND remote_payload<>'')
@@ -2049,17 +2316,50 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
             local semantic_changed = previous ~= nil
                 and canonical(annotation_semantic(previous_annotation))
                     ~= canonical(annotation_semantic(annotation))
-            -- Keep inflight claims, replace-delete queues and every ambiguous
-            -- quarantine state intact so an ordinary snapshot refresh can never
-            -- re-queue an unconfirmed write or duplicate a created replacement.
+            -- Keep inflight claims, replace-delete queues, manual dispositions
+            -- (ignored / confirmed_unlinked), and every ambiguous quarantine
+            -- state intact so an ordinary snapshot refresh can never re-queue
+            -- an unconfirmed write or duplicate a created replacement.
             local preserve_state = state == "inflight"
                 or state == "replace_delete_pending"
                 or state == "replace_delete_unknown"
                 or state == "unknown"
                 or state == "delete_unknown"
                 or (state == "rejected" and not semantic_changed)
+                or (state == "ignored" and not semantic_changed)
+                or (state == "confirmed_unlinked" and not semantic_changed)
+            local forced_error = nil
+            local restore_remote_upload = nil
             if previous and state ~= "local_bookmark" and not preserve_state then
-                if state == "rejected" and semantic_changed then
+                if state == "confirmed_unlinked" and semantic_changed then
+                    state = "unknown"
+                    forced_error = "unlinked_remote_modified"
+                elseif state == "ignored" and semantic_changed then
+                    if previous.last_error == "ignored_unverified" then
+                        state = previous.replacement_id ~= ""
+                            and "replace_delete_unknown" or "unknown"
+                        forced_error = "unlinked_remote_modified"
+                    elseif previous.replacement_id ~= "" then
+                        if remote_id ~= "" and remote_kind ~= ""
+                            and (remote_kind ~= "thought"
+                                or previous.remote_payload ~= "") then
+                            state = "replace_delete_pending"
+                        else
+                            state = "replace_delete_unknown"
+                            forced_error = remote_id == "" and "remote_id_unknown"
+                                or "missing_remote_payload"
+                        end
+                    elseif remote_id ~= "" and remote_kind == "thought"
+                        and previous.remote_payload == "" then
+                        state = "unknown"
+                        forced_error = "missing_remote_payload"
+                    elseif remote_id ~= "" and remote_kind ~= ""
+                        and remote_kind ~= annotation.kind then
+                        state = "delete_pending"
+                    else
+                        state = remote_id ~= "" and "update_pending" or "local_only"
+                    end
+                elseif state == "rejected" and semantic_changed then
                     if previous.replacement_id ~= "" then
                         state = remote_id ~= "" and "replace_delete_pending"
                             or "replace_delete_unknown"
@@ -2085,6 +2385,7 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                             and previous.remote_content_hash == current_hash
                             and (remote_kind == "" or remote_kind == annotation.kind) then
                             state = "synced"
+                            forced_error = ""
                         else
                             state = "update_pending"
                         end
@@ -2097,6 +2398,23 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                         annotation.kind, annotation)
                     if current_hash ~= previous.remote_content_hash then
                         state = "update_pending"
+                    end
+                end
+                -- If offline edits or selection resizes end up matching the
+                -- confirmed remote version again (and no replacement cleanup
+                -- is pending), cancel the redundant replace and return to synced.
+                if (state == "update_pending" or state == "delete_pending")
+                    and remote_id ~= "" and previous.replacement_id == ""
+                    and previous.remote_content_hash ~= ""
+                    and (remote_kind == "" or remote_kind == annotation.kind) then
+                    local current_hash = annotation_content_hash(
+                        annotation.kind, annotation)
+                    if current_hash == previous.remote_content_hash then
+                        state = "synced"
+                        forced_error = ""
+                        if upload_payload == "" and previous.remote_payload ~= "" then
+                            restore_remote_upload = previous.remote_payload
+                        end
                     end
                 end
             end
@@ -2115,16 +2433,21 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                     or (state == "delete_pending" and remote_id ~= ""
                         and remote_kind ~= annotation.kind))
             local stored_upload = upload_payload
-            if stored_upload == "" and not clear_upload then
+            if stored_upload == "" and restore_remote_upload then
+                stored_upload = restore_remote_upload
+            elseif stored_upload == "" and not clear_upload then
                 stored_upload = previous_upload
             end
             -- Never let a successful re-localization wipe the network/migration
-            -- failure reason on an already quarantined review row.
+            -- failure reason or manual disposition on a review/ignored row.
             local keep_review_error = previous ~= nil
                 and (state == "unknown" or state == "delete_unknown"
-                    or state == "replace_delete_unknown" or state == "rejected")
+                    or state == "replace_delete_unknown" or state == "rejected"
+                    or state == "ignored" or state == "confirmed_unlinked")
                 and previous.last_error ~= ""
-            if keep_review_error then
+            if forced_error ~= nil then
+                last_error = forced_error
+            elseif keep_review_error then
                 last_error = previous.last_error
             elseif upload_payload ~= "" then
                 last_error = ""
@@ -2137,7 +2460,7 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                 last_error = last_error or "position_pending"
             end
             local row_updated_at = now
-            if previous and previous.sync_state == "inflight" then
+            if previous and (previous.sync_state == "inflight" or preserve_state) then
                 if semantic_changed or previous.kind ~= annotation.kind then
                     row_updated_at = math.max(now, previous.updated_at + 1)
                 else
@@ -2202,6 +2525,19 @@ function LibraryDB:putLocalAnnotationSnapshot(book_id, document_path, annotation
                     or (prev_state == "rejected" and not previous.present)
                     or (prev_state == "delete_pending" and not previous.present) then
                     keep_absent_state:reset():bind(local_id):step()
+                elseif prev_state == "confirmed_unlinked" then
+                    local delete_err = previous.last_error ~= ""
+                        and previous.last_error or "remote_id_unknown"
+                    update_missing_with_error:reset():bind(
+                        "delete_unknown", now, delete_err, local_id):step()
+                elseif prev_state == "ignored"
+                    and previous.last_error == "ignored_unverified" then
+                    local next_state = previous.replacement_id ~= ""
+                        and "replace_delete_unknown" or "delete_unknown"
+                    local delete_err = previous.remote_id == ""
+                        and "remote_id_unknown" or "unknown"
+                    update_missing_with_error:reset():bind(
+                        next_state, now, delete_err, local_id):step()
                 elseif previous.replacement_id ~= "" then
                     local next_state = previous.remote_id ~= ""
                         and "replace_delete_pending" or "replace_delete_unknown"
@@ -2336,26 +2672,55 @@ function LibraryDB:claimLocalAnnotationWork(owner, book_id)
         tostring(math.random(100000, 999999)) }, ":")
     local stmt
     local item
+    local noop_cleared = false
     local transaction_open = false
     local ok, err = pcall(function()
         db:exec("BEGIN IMMEDIATE")
         transaction_open = true
-        stmt = db:prepare("SELECT " .. ANNOTATION_OUTBOX_COLUMNS .. [[
-            FROM local_annotation_outbox
-            WHERE (]] .. ANNOTATION_OUTBOX_RUNNABLE_WHERE .. [[)
-              AND (last_attempt_at=0 OR last_attempt_at<=?)
-              AND (?='' OR book_id=?)
-            ORDER BY updated_at, local_id LIMIT 1
-        ]])
-        item = annotation_outbox_row(
-            stmt:reset():bind(os.time() - 60, book_id or "", book_id or ""):step())
-        close_statement(stmt)
-        stmt = nil
+        local now = os.time()
+        while true do
+            stmt = db:prepare("SELECT " .. ANNOTATION_OUTBOX_COLUMNS .. [[
+                FROM local_annotation_outbox
+                WHERE (]] .. ANNOTATION_OUTBOX_RUNNABLE_WHERE .. [[)
+                  AND (last_attempt_at=0 OR last_attempt_at<=?)
+                  AND (?='' OR book_id=?)
+                ORDER BY updated_at, local_id LIMIT 1
+            ]])
+            item = annotation_outbox_row(
+                stmt:reset():bind(now - 60, book_id or "", book_id or ""):step())
+            close_statement(stmt)
+            stmt = nil
+            if not item then break end
+            -- Cancel redundant update/replace tasks if the local annotation
+            -- already matches the confirmed remote version and no old-version
+            -- cleanup is pending.
+            if item.present
+                and (item.sync_state == "update_pending"
+                    or item.sync_state == "delete_pending")
+                and item.remote_id ~= ""
+                and item.replacement_id == ""
+                and item.remote_content_hash ~= ""
+                and item.remote_content_hash == item.content_hash
+                and (item.remote_kind == "" or item.remote_kind == item.kind) then
+                local noop_stmt = db:prepare([[
+                    UPDATE local_annotation_outbox
+                       SET sync_state='synced', last_error='',
+                           reject_count=0, reject_hash='',
+                           claim_token='', claimed_at=0
+                     WHERE local_id=? AND sync_state=?
+                ]])
+                noop_stmt:reset():bind(item.local_id, item.sync_state):step()
+                close_statement(noop_stmt)
+                noop_cleared = true
+                item = nil
+            else
+                break
+            end
+        end
         if item then
             item.original_state = item.sync_state
             item.claim_token = token
             item.database_path = path
-            local now = os.time()
             stmt = db:prepare([[
                 UPDATE local_annotation_outbox
                    SET sync_state='inflight', claim_token=?, claimed_at=?,
@@ -2371,7 +2736,8 @@ function LibraryDB:claimLocalAnnotationWork(owner, book_id)
     close_statement(stmt)
     if not ok and transaction_open then pcall(function() db:exec("ROLLBACK") end) end
     pcall(function() db:close() end)
-    if not ok then logger.warn("library_db annotation claim failed:", err) end
+    if not ok then logger.warn("library_db annotation claim failed:", err)
+    elseif noop_cleared then status_changed(self) end
     return ok and item or nil
 end
 
@@ -2721,6 +3087,176 @@ local function safe_annotation_reason(value, state)
     return state == "rejected" and "rejected" or "unknown"
 end
 
+local ANNOTATION_REVIEW_STATES_SQL =
+    "('rejected', 'unknown', 'delete_unknown', 'replace_delete_unknown')"
+
+local ANNOTATION_REVIEW_COLUMNS = [[
+    local_id, book_id, document_path, kind, payload,
+    present, sync_state, remote_id, remote_kind, replacement_id,
+    last_error, updated_at, remote_payload, replacement_kind,
+    replacement_hash, replacement_payload, remote_content_hash, upload_payload
+]]
+
+local function annotation_review_record(row, db_path)
+    if not row then return nil end
+    local kind = tostring(row[4])
+    local state = tostring(row[7])
+    local parsed = decode(row[5]) or {}
+    return {
+        local_id = tostring(row[1]),
+        book_id = tostring(row[2]),
+        document_path = tostring(row[3]),
+        kind = kind,
+        present = tonumber(row[6]) == 1,
+        sync_state = state,
+        remote_id = tostring(row[8] or ""),
+        remote_kind = tostring(row[9] or ""),
+        replacement_id = tostring(row[10] or ""),
+        reason = safe_annotation_reason(row[11], state),
+        updated_at = tonumber(row[12]) or 0,
+        has_remote_payload = tostring(row[13] or "") ~= "",
+        replacement_kind = tostring(row[14] or ""),
+        replacement_hash = tostring(row[15] or ""),
+        has_replacement_payload = tostring(row[16] or "") ~= "",
+        remote_content_hash = tostring(row[17] or ""),
+        has_upload_payload = tostring(row[18] or "") ~= "",
+        content_hash = annotation_content_hash(kind, parsed),
+        text = truncate_utf8(parsed.text, 48),
+        note = truncate_utf8(parsed.note, 48),
+        database_path = db_path,
+    }
+end
+
+function LibraryDB:annotationReviewPage(cursor, direction)
+    direction = direction or "first"
+    local condition, order
+    if direction == "first" then
+        condition = ""
+        order = "updated_at DESC, book_id ASC, local_id ASC"
+    elseif direction == "next" then
+        condition = [[
+            AND (updated_at < ?
+                 OR (updated_at = ? AND (book_id > ?
+                     OR (book_id = ? AND local_id > ?))))
+        ]]
+        order = "updated_at DESC, book_id ASC, local_id ASC"
+    elseif direction == "previous" then
+        condition = [[
+            AND (updated_at > ?
+                 OR (updated_at = ? AND (book_id < ?
+                     OR (book_id = ? AND local_id < ?))))
+        ]]
+        order = "updated_at ASC, book_id DESC, local_id DESC"
+    else
+        return nil
+    end
+    if direction ~= "first" and (type(cursor) ~= "table"
+        or tonumber(cursor.updated_at) == nil
+        or tostring(cursor.local_id or "") == "") then
+        return nil
+    end
+    local db_path = self:databasePath()
+    local db = self:open()
+    if not db then return nil end
+    local stmt
+    local record, position, total
+    local ok, err = pcall(function()
+        stmt = db:prepare(([=[
+            WITH selected AS (
+                SELECT %s
+                  FROM local_annotation_outbox
+                 WHERE sync_state IN %s %s
+                 ORDER BY %s LIMIT 1
+            )
+            SELECT selected.*,
+                   (SELECT COUNT(*) FROM local_annotation_outbox q
+                     WHERE q.sync_state IN %s
+                       AND (q.updated_at > selected.updated_at
+                            OR (q.updated_at = selected.updated_at
+                                AND (q.book_id < selected.book_id
+                                     OR (q.book_id = selected.book_id
+                                         AND q.local_id <= selected.local_id))))),
+                   (SELECT COUNT(*) FROM local_annotation_outbox q
+                     WHERE q.sync_state IN %s)
+              FROM selected
+        ]=]):format(
+            ANNOTATION_REVIEW_COLUMNS, ANNOTATION_REVIEW_STATES_SQL, condition, order,
+            ANNOTATION_REVIEW_STATES_SQL, ANNOTATION_REVIEW_STATES_SQL
+        ))
+        local query = stmt:reset()
+        if direction ~= "first" then
+            local ts = math.floor(tonumber(cursor.updated_at))
+            local bid = tostring(cursor.book_id or "")
+            local lid = tostring(cursor.local_id or "")
+            query:bind(ts, ts, bid, bid, lid)
+        end
+        local row = query:step()
+        if row then
+            record = annotation_review_record(row, db_path)
+            position, total = tonumber(row[19]) or 1, tonumber(row[20]) or 1
+        end
+    end)
+    close_statement(stmt)
+    pcall(function() db:close() end)
+    if not ok then
+        logger.warn("library_db annotation review page failed:", err)
+        return nil
+    end
+    return record, position, total
+end
+
+function LibraryDB:listAnnotationReviewSummary(limit_per_book)
+    limit_per_book = math.max(1, math.floor(tonumber(limit_per_book) or 3))
+    local db_path = self:databasePath()
+    local db = self:open()
+    if not db then return {} end
+    local group_stmt, sample_stmt
+    local groups = {}
+    local ok, err = pcall(function()
+        group_stmt = db:prepare([[
+            SELECT book_id, COUNT(*)
+              FROM local_annotation_outbox
+             WHERE sync_state IN ]] .. ANNOTATION_REVIEW_STATES_SQL .. [[
+             GROUP BY book_id
+             ORDER BY book_id
+        ]])
+        local grow = group_stmt:reset():step()
+        while grow do
+            groups[#groups + 1] = {
+                book_id = tostring(grow[1]),
+                total = tonumber(grow[2]) or 0,
+                records = {},
+            }
+            grow = group_stmt:step()
+        end
+        close_statement(group_stmt)
+        group_stmt = nil
+        if #groups > 0 then
+            sample_stmt = db:prepare("SELECT " .. ANNOTATION_REVIEW_COLUMNS .. [[
+                FROM local_annotation_outbox
+               WHERE book_id=? AND sync_state IN ]] .. ANNOTATION_REVIEW_STATES_SQL .. [[
+               ORDER BY updated_at DESC, local_id ASC
+               LIMIT ?
+            ]])
+            for _, group in ipairs(groups) do
+                local srow = sample_stmt:reset():bind(group.book_id, limit_per_book):step()
+                while srow do
+                    group.records[#group.records + 1] = annotation_review_record(srow, db_path)
+                    srow = sample_stmt:step()
+                end
+            end
+        end
+    end)
+    close_statement(group_stmt)
+    close_statement(sample_stmt)
+    pcall(function() db:close() end)
+    if not ok then
+        logger.warn("library_db annotation review summary failed:", err)
+        return {}
+    end
+    return groups
+end
+
 function LibraryDB:listAnnotationReview()
     local db_path = self:databasePath()
     local db = self:open()
@@ -2728,38 +3264,14 @@ function LibraryDB:listAnnotationReview()
     local stmt
     local items = {}
     local ok, err = pcall(function()
-        stmt = db:prepare([[
-            SELECT local_id, book_id, document_path, kind, payload,
-                   present, sync_state, remote_id, remote_kind, replacement_id,
-                   last_error, updated_at, remote_payload
-              FROM local_annotation_outbox
-             WHERE sync_state IN (
-                 'rejected', 'unknown', 'delete_unknown',
-                 'replace_delete_unknown'
-             )
-             ORDER BY updated_at DESC, book_id, local_id
+        stmt = db:prepare("SELECT " .. ANNOTATION_REVIEW_COLUMNS .. [[
+            FROM local_annotation_outbox
+           WHERE sync_state IN ]] .. ANNOTATION_REVIEW_STATES_SQL .. [[
+           ORDER BY updated_at DESC, book_id ASC, local_id ASC
         ]])
         local row = stmt:reset():step()
         while row do
-            local state = tostring(row[7])
-            local parsed = decode(row[5]) or {}
-            items[#items + 1] = {
-                local_id = tostring(row[1]),
-                book_id = tostring(row[2]),
-                document_path = tostring(row[3]),
-                kind = tostring(row[4]),
-                present = tonumber(row[6]) == 1,
-                sync_state = state,
-                remote_id = tostring(row[8] or ""),
-                remote_kind = tostring(row[9] or ""),
-                replacement_id = tostring(row[10] or ""),
-                reason = safe_annotation_reason(row[11], state),
-                updated_at = tonumber(row[12]) or 0,
-                has_remote_payload = tostring(row[13] or "") ~= "",
-                text = truncate_utf8(parsed.text, 48),
-                note = truncate_utf8(parsed.note, 48),
-                database_path = db_path,
-            }
+            items[#items + 1] = annotation_review_record(row, db_path)
             row = stmt:step()
         end
     end)
@@ -2796,7 +3308,16 @@ local function update_annotation_review(self, record, action)
             read_stmt:reset():bind(tostring(record.local_id)):step())
         close_statement(read_stmt)
         read_stmt = nil
-        if not current or current.sync_state ~= record.sync_state then
+        local stale = not current
+            or current.sync_state ~= record.sync_state
+            or (record.content_hash ~= nil and current.content_hash ~= record.content_hash)
+            or (record.updated_at ~= nil and current.updated_at ~= record.updated_at)
+            or (record.present ~= nil and current.present ~= record.present)
+            or (record.kind ~= nil and current.kind ~= record.kind)
+            or (record.remote_id ~= nil and current.remote_id ~= record.remote_id)
+            or (record.remote_kind ~= nil and current.remote_kind ~= record.remote_kind)
+            or (record.replacement_id ~= nil and current.replacement_id ~= record.replacement_id)
+        if stale then
             fail_reason = "state_changed"
             db:exec("COMMIT")
             transaction_open = false
@@ -2810,35 +3331,103 @@ local function update_annotation_review(self, record, action)
                 ]])
                 write_stmt:reset():bind(current.local_id, current.sync_state):step()
             else
-                local remote_id = current.replacement_id ~= ""
-                    and current.replacement_id or current.remote_id
-                local remote_kind = current.replacement_kind ~= ""
-                    and current.replacement_kind
-                    or (current.remote_kind ~= "" and current.remote_kind or current.kind)
-                local remote_payload = current.replacement_payload_raw ~= ""
-                    and current.replacement_payload_raw
-                    or (current.remote_payload_raw ~= "" and current.remote_payload_raw
-                        or current.upload_raw)
-                write_stmt = db:prepare([[
-                    UPDATE local_annotation_outbox
-                       SET sync_state='synced', remote_id=?, remote_kind=?,
-                           remote_payload=?, remote_content_hash=?,
-                           replacement_id='', replacement_kind='',
-                           replacement_hash='', replacement_payload='',
-                           reject_count=0, reject_hash='',
-                           last_attempt_at=0, last_error='',
-                           claim_token='', claimed_at=0
-                     WHERE local_id=? AND sync_state=?
-                ]])
-                write_stmt:reset():bind(
-                    tostring(remote_id or ""), tostring(remote_kind or ""),
-                    tostring(remote_payload or ""), tostring(current.content_hash or ""),
-                    current.local_id, current.sync_state
-                ):step()
+                -- Promote to 'synced' only when a verified cloud ID matches the
+                -- current local annotation kind/version (and thought delete
+                -- coordinates). Otherwise mark 'confirmed_unlinked' so reopening
+                -- never duplicates it and later edits/deletes never issue empty-
+                -- ID or wrong-ID remote requests.
+                local verified = false
+                local remote_id = current.remote_id
+                local remote_kind = current.remote_kind
+                local remote_payload = current.remote_payload_raw
+                local unlinked_reason = "remote_id_unknown"
+                if current.replacement_id ~= "" then
+                    local rep_payload = current.replacement_payload_raw
+                    if current.replacement_kind == current.kind
+                        and current.replacement_hash ~= ""
+                        and current.replacement_hash == current.content_hash
+                        and (current.kind ~= "thought" or rep_payload ~= "") then
+                        verified = true
+                        remote_id = current.replacement_id
+                        remote_kind = current.kind
+                        remote_payload = rep_payload ~= "" and rep_payload
+                            or current.upload_raw
+                    else
+                        unlinked_reason = (current.kind == "thought" and rep_payload == "")
+                            and "missing_remote_payload" or "remote_id_unknown"
+                    end
+                elseif current.remote_id ~= "" then
+                    if current.last_error == "legacy_replacement_unverified" then
+                        local candidate_payload = current.remote_payload_raw ~= ""
+                            and current.remote_payload_raw or current.upload_raw
+                        if current.kind ~= "thought" or candidate_payload ~= "" then
+                            verified = true
+                            remote_id = current.remote_id
+                            remote_kind = current.kind
+                            remote_payload = candidate_payload
+                        else
+                            unlinked_reason = "missing_remote_payload"
+                        end
+                    elseif current.remote_kind == current.kind
+                        and current.remote_content_hash ~= ""
+                        and current.remote_content_hash == current.content_hash
+                        and (current.kind ~= "thought"
+                            or current.remote_payload_raw ~= "") then
+                        verified = true
+                    elseif current.remote_kind == "thought"
+                        and current.remote_payload_raw == "" then
+                        unlinked_reason = "missing_remote_payload"
+                    end
+                end
+                if verified then
+                    write_stmt = db:prepare([[
+                        UPDATE local_annotation_outbox
+                           SET sync_state='synced', remote_id=?, remote_kind=?,
+                               remote_payload=?, remote_content_hash=?,
+                               replacement_id='', replacement_kind='',
+                               replacement_hash='', replacement_payload='',
+                               reject_count=0, reject_hash='',
+                               last_attempt_at=0, last_error='',
+                               claim_token='', claimed_at=0
+                         WHERE local_id=? AND sync_state=?
+                    ]])
+                    write_stmt:reset():bind(
+                        tostring(remote_id or ""), tostring(remote_kind or ""),
+                        tostring(remote_payload or ""), tostring(current.content_hash or ""),
+                        current.local_id, current.sync_state
+                    ):step()
+                else
+                    write_stmt = db:prepare([[
+                        UPDATE local_annotation_outbox
+                           SET sync_state='confirmed_unlinked',
+                               remote_content_hash=?,
+                               reject_count=0, reject_hash='',
+                               last_attempt_at=0, last_error=?,
+                               claim_token='', claimed_at=0
+                         WHERE local_id=? AND sync_state=?
+                    ]])
+                    write_stmt:reset():bind(
+                        tostring(current.content_hash or ""),
+                        unlinked_reason,
+                        current.local_id, current.sync_state
+                    ):step()
+                end
             end
         elseif action == "retry" then
             local next_state
-            if current.replacement_id ~= "" and current.remote_id ~= "" then
+            if current.replacement_id ~= "" then
+                if current.remote_id == "" then
+                    fail_reason = "missing_remote_id"
+                    db:exec("COMMIT")
+                    transaction_open = false
+                    return
+                end
+                if current.remote_kind == "" then
+                    fail_reason = "missing_remote_kind"
+                    db:exec("COMMIT")
+                    transaction_open = false
+                    return
+                end
                 if current.remote_kind == "thought" and current.remote_payload_raw == "" then
                     fail_reason = "missing_remote_payload"
                     db:exec("COMMIT")
@@ -2848,21 +3437,31 @@ local function update_annotation_review(self, record, action)
                 next_state = "replace_delete_pending"
             elseif not current.present then
                 if current.remote_id == "" then
-                    write_stmt = db:prepare([[
-                        DELETE FROM local_annotation_outbox
-                         WHERE local_id=? AND sync_state=?
-                    ]])
-                    write_stmt:reset():bind(current.local_id, current.sync_state):step()
-                else
-                    if current.remote_kind == "thought" and current.remote_payload_raw == "" then
-                        fail_reason = "missing_remote_payload"
-                        db:exec("COMMIT")
-                        transaction_open = false
-                        return
-                    end
-                    next_state = "delete_pending"
+                    fail_reason = "missing_remote_id"
+                    db:exec("COMMIT")
+                    transaction_open = false
+                    return
                 end
+                if current.remote_kind == "" then
+                    fail_reason = "missing_remote_kind"
+                    db:exec("COMMIT")
+                    transaction_open = false
+                    return
+                end
+                if current.remote_kind == "thought" and current.remote_payload_raw == "" then
+                    fail_reason = "missing_remote_payload"
+                    db:exec("COMMIT")
+                    transaction_open = false
+                    return
+                end
+                next_state = "delete_pending"
             else
+                if current.remote_id ~= "" and current.remote_kind == "" then
+                    fail_reason = "missing_remote_kind"
+                    db:exec("COMMIT")
+                    transaction_open = false
+                    return
+                end
                 if current.remote_id ~= "" and current.remote_kind == "thought"
                     and current.remote_payload_raw == "" then
                     fail_reason = "missing_remote_payload"
@@ -2870,7 +3469,11 @@ local function update_annotation_review(self, record, action)
                     transaction_open = false
                     return
                 end
-                next_state = current.remote_id ~= "" and "update_pending" or "local_only"
+                if current.remote_id ~= "" and current.remote_kind ~= current.kind then
+                    next_state = "delete_pending"
+                else
+                    next_state = current.remote_id ~= "" and "update_pending" or "local_only"
+                end
             end
             if next_state then
                 local next_error = current.upload_raw == "" and current.present
@@ -2894,15 +3497,19 @@ local function update_annotation_review(self, record, action)
                 ]])
                 write_stmt:reset():bind(current.local_id, current.sync_state):step()
             else
+                local ignored_reason = current.sync_state == "rejected"
+                    and "ignored_rejected" or "ignored_unverified"
                 write_stmt = db:prepare([[
                     UPDATE local_annotation_outbox
-                       SET sync_state='local_existing',
+                       SET sync_state='ignored',
                            reject_count=0, reject_hash='',
-                           last_attempt_at=0, last_error='',
+                           last_attempt_at=0, last_error=?,
                            claim_token='', claimed_at=0
                      WHERE local_id=? AND sync_state=?
                 ]])
-                write_stmt:reset():bind(current.local_id, current.sync_state):step()
+                write_stmt:reset():bind(
+                    ignored_reason, current.local_id, current.sync_state
+                ):step()
             end
         end
         if write_stmt then

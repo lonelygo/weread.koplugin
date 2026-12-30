@@ -446,18 +446,139 @@ view.library_db.dismissAnnotationReview = function() ann_dismissed = ann_dismiss
 review_ann_btn.callback()
 assert(opened and opened.title == "核对标注记录"
     and opened.body.text:find("三体", 1, true)
-    and opened.body.text:find("测试批注", 1, true),
-    "annotation review dialog did not open with book and excerpt")
+    and opened.body.text:find("待处理操作：上传新标注失败", 1, true)
+    and opened.body.text:find("测试批注", 1, true)
+    and opened:getButtonById("retry").text == "重试上传",
+    "annotation review dialog did not render book, pending action, excerpt and action-specific retry button")
 opened:getButtonById("confirm").callback()
 assert(opened.text:find("三体", 1, true) and opened.text:find("测试批注", 1, true),
     "confirm annotation review prompt omitted book or excerpt")
 opened:pressOK()
-assert(ann_confirmed == 1 and opened.body.text:find("弱小和无知不是生存的障碍", 1, true),
+assert(ann_confirmed == 1 and opened.body.text:find("弱小和无知不是生存的障碍", 1, true)
+    and opened.body.text:find("待处理操作：历史记录需要核对", 1, true),
     "confirming first review annotation did not advance to second record")
 opened:getButtonById("dismiss").callback()
 opened:pressOK()
 assert(ann_dismissed == 1 and shown_message:find("没有需要核对的标注记录", 1, true),
     "dismissing final review annotation did not close cleanly")
+
+-- P2-1 & P2-2: Cursor-paginated annotation review across 200 same-book records
+-- with cached book titles and operation-specific retry labels/errors.
+local ann_list_calls, ann_page_calls = 0, 0
+local ann_removed = {}
+view.library_db.listAnnotationReview = function()
+    ann_list_calls = ann_list_calls + 1
+    return {}
+end
+local paged_ann_rows = {
+    [1] = {
+        local_id = "ko:del-ok", book_id = "book-200", present = false,
+        sync_state = "delete_unknown", remote_id = "rv-1", remote_kind = "thought",
+        reason = "unknown", updated_at = 2000, text = "已删划线", note = "已删想法",
+    },
+    [2] = {
+        local_id = "ko:del-noid", book_id = "book-200", present = false,
+        sync_state = "delete_unknown", remote_id = "", remote_kind = "",
+        reason = "remote_id_unknown", updated_at = 1999, text = "缺ID划线", note = "缺ID想法",
+    },
+    [3] = {
+        local_id = "ko:rep-clean", book_id = "book-200", present = true,
+        sync_state = "replace_delete_unknown", remote_id = "bm-1", remote_kind = "highlight",
+        replacement_id = "rv-2", reason = "unknown", updated_at = 1998,
+        text = "替换划线", note = "替换想法",
+    },
+}
+for i = 4, 200 do
+    paged_ann_rows[i] = {
+        local_id = string.format("ko:p-%03d", i), book_id = "book-200", present = true,
+        sync_state = "rejected", remote_id = "rv-" .. i, remote_kind = "thought",
+        reason = "rejected", updated_at = 2001 - i, text = "原文" .. i, note = "想法" .. i,
+    }
+end
+view.library_db.annotationReviewPage = function(_self, cursor, direction)
+    ann_page_calls = ann_page_calls + 1
+    local idx
+    if direction == "first" then
+        idx = 1
+    else
+        local cur_idx = 2001 - cursor.updated_at
+        idx = direction == "next" and (cur_idx + 1) or (cur_idx - 1)
+    end
+    while paged_ann_rows[idx] and ann_removed[paged_ann_rows[idx].local_id] do
+        idx = direction == "previous" and (idx - 1) or (idx + 1)
+    end
+    local picked = paged_ann_rows[idx]
+    if not picked then return nil end
+    local pos, tot = 0, 0
+    for i = 1, 200 do
+        if not ann_removed[paged_ann_rows[i].local_id] then
+            tot = tot + 1
+            if i <= idx then pos = tot end
+        end
+    end
+    local copy = {}
+    for k, v in pairs(picked) do copy[k] = v end
+    return copy, pos, tot
+end
+view.library_db.retryAnnotationReview = function(_self, record)
+    if record.remote_id == "" and record.present == false then
+        return false, "missing_remote_id"
+    end
+    return true
+end
+view.library_db.dismissAnnotationReview = function(_self, record)
+    ann_removed[record.local_id] = true
+    return true
+end
+local titles_before_ann = review_title_reads
+status.account_key, status.available = account_key, true
+view:showAnnotationReview()
+local ann_dialog = opened
+assert(ann_page_calls == 1 and ann_list_calls == 0
+    and review_title_reads == titles_before_ann + 1
+    and opened.body.text:find("第 1 条，共 200 条", 1, true)
+    and opened.body.text:find("待处理操作：等待删除云端记录", 1, true)
+    and opened:getButtonById("retry").text == "重试删除",
+    "paged annotation review did not avoid full list or show delete pending action")
+opened:getButtonById("retry").callback()
+assert(opened.text:find("重试删除该条标注", 1, true)
+    and not opened.text:find("避免重复创建", 1, true),
+    "delete retry prompt misleadingly warned about duplicate creation")
+package.loaded["ui/uimanager"]:close(opened)
+-- Page 2: missing remote ID deletion refuses cleanly without closing dialog.
+opened:getButtonById("next").callback()
+assert(opened == ann_dialog and ann_page_calls == 2
+    and review_title_reads == titles_before_ann + 1
+    and opened.body.text:find("第 2 条，共 200 条", 1, true)
+    and opened.body.text:find("缺少云端 ID 无法自动删除", 1, true),
+    "same-book page 2 reloaded book title or failed to render missing-ID delete action")
+local uploads_before_noid = uploads
+opened:getButtonById("retry").callback()
+opened:pressOK()
+assert(shown_message:find("缺少微信读书远端 ID", 1, true)
+    and uploads == uploads_before_noid,
+    "missing_remote_id retry did not show clear error or triggered sync")
+-- Page 3: replace_delete_unknown shows removing old version action & retry label.
+ann_dialog:getButtonById("next").callback()
+assert(ann_dialog.body.text:find("等待清理旧版本", 1, true)
+    and ann_dialog:getButtonById("retry").text == "重试清理旧版本"
+    and review_title_reads == titles_before_ann + 1,
+    "replace_delete_unknown did not update retry label or reused title cache")
+-- Page 4: rejected update shows update action & retry label.
+ann_dialog:getButtonById("next").callback()
+assert(ann_dialog.body.text:find("更新云端标注失败", 1, true)
+    and ann_dialog:getButtonById("retry").text == "重试更新"
+    and review_title_reads == titles_before_ann + 1,
+    "rejected update did not show update pending action or reused title cache")
+-- Dismiss page 4 -> advances to page 5 (now 4 of 199) in place without rebuilding.
+ann_dialog:getButtonById("dismiss").callback()
+opened:pressOK()
+assert(opened == ann_dialog and opened.body.text:find("第 4 条，共 199 条", 1, true)
+    and opened.body.text:find("原文5", 1, true),
+    "dismissing paged annotation did not advance in place")
+ann_dialog:getButtonById("close").callback()
+view.library_db.annotationReviewPage = nil
+
 view:showManualSyncResult("choice_stale", status)
 assert(shown_message:find("本次选择未执行", 1, true),
     "choice_stale manual sync message was missing or misleading")

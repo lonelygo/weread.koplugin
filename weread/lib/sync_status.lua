@@ -252,11 +252,19 @@ function SyncStatus.reviewBooks(plugin, status)
             item.issues[#item.issues + 1] = issue
         end
     end
-    if ((status.rejected_annotations or 0) > 0 or (status.unknown_annotations or 0) > 0)
-        and type(db.listAnnotationReview) == "function" then
-        for _, record in ipairs(db:listAnnotationReview()) do
-            local item = add(record.book_id)
-            item.review_annotations[#item.review_annotations + 1] = record
+    if (status.rejected_annotations or 0) > 0 or (status.unknown_annotations or 0) > 0 then
+        if type(db.listAnnotationReviewSummary) == "function" then
+            for _, group in ipairs(db:listAnnotationReviewSummary(3)) do
+                local item = add(group.book_id)
+                item.review_annotation_count = group.total
+                item.review_annotations = group.records or {}
+            end
+        elseif type(db.listAnnotationReview) == "function" then
+            for _, record in ipairs(db:listAnnotationReview()) do
+                local item = add(record.book_id)
+                item.review_annotations[#item.review_annotations + 1] = record
+                item.review_annotation_count = #item.review_annotations
+            end
         end
     end
     table.sort(items, function(a, b)

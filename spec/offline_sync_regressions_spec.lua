@@ -1999,11 +1999,735 @@ do
     assert(db:dismissAnnotationReview(edited_rec))
     assert(#db:listAnnotationReview() == 0
         and db:localAnnotationStatus().synced == 2
-        and db:localAnnotationStatus().local_existing == 1)
+        and db:localAnnotationStatus().ignored == 1)
+    -- Re-capturing full snapshot after dismiss must keep ignored quiet.
+    assert(db:putLocalAnnotationSnapshot("book", "/b.epub", {
+        {
+            id = "v7-synced", page = "p1", text = "t1", note = "n1", drawer = "lighten",
+            _weread_upload = { bookId = "book", chapterUid = 1, range = "10-14", markText = "t1" },
+        },
+        {
+            id = "v7-edited", page = "p2", text = "t2", note = "n2", drawer = "lighten",
+            _weread_upload = { bookId = "book", chapterUid = 1, range = "80-83", markText = "t2" },
+        },
+        {
+            id = "v7-unverified", page = "p3", text = "t3", note = "n3", drawer = "lighten",
+            _weread_upload = { bookId = "book", chapterUid = 1, range = "20-25", markText = "t3" },
+        },
+    }, {}))
+    assert(db:localAnnotationStatus().ignored == 1
+        and db:nextLocalAnnotationWork() == nil,
+        "dismissed legacy annotation re-queued on full snapshot reopen")
 
     os.remove(db_path)
     os.remove(db_path .. "-wal")
     os.remove(db_path .. "-shm")
+end
+
+-- 14. v1.8.19 audit P0-1, P0-2 (A/B/C), P0-4, P1-2: Full post-review lifecycle
+-- (confirm/ignore/retry -> close/reopen/full snapshot -> reconnect -> edit/delete)
+-- and offline edit-and-revert deduplication.
+do
+    local unique = os.tmpname()
+    os.remove(unique)
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-v20-lifecycle" } end
+            if key == "sync" then return { upload_annotations = true } end
+            return default
+        end,
+    }
+    local db = LibraryDB:new(settings)
+    local path = db:databasePath()
+
+    local cloud_bm, cloud_rv = {}, {}
+    local seq, empty_deletes = 0, 0
+    local create_rv_calls, remove_rv_calls, remove_bm_calls = 0, 0, 0
+    local lose_rv_reply, reject_rv_create = false, false
+    local active_task
+    local function count_map(map)
+        local n = 0
+        for _ in pairs(map) do n = n + 1 end
+        return n
+    end
+    local function clear_map(map)
+        for k in pairs(map) do map[k] = nil end
+    end
+    local coord = OfflineAnnotations:new{
+        library_db = db,
+        settings = settings,
+        client = {
+            add_bookmark = function(_self, payload)
+                seq = seq + 1
+                local id = "bm" .. seq
+                cloud_bm[id] = { range = payload.range, markText = payload.markText }
+                return id
+            end,
+            remove_bookmark = function(_self, id)
+                remove_bm_calls = remove_bm_calls + 1
+                if tostring(id or "") == "" then empty_deletes = empty_deletes + 1; return false, "rejected" end
+                cloud_bm[id] = nil
+                return true
+            end,
+            add_private_review = function(_self, payload)
+                create_rv_calls = create_rv_calls + 1
+                if reject_rv_create then return nil, "rejected" end
+                seq = seq + 1
+                local id = "rv" .. seq
+                cloud_rv[id] = { content = payload.content, range = payload.range }
+                if lose_rv_reply then return nil, "unknown" end
+                return id
+            end,
+            remove_private_review = function(_self, id)
+                remove_rv_calls = remove_rv_calls + 1
+                if tostring(id or "") == "" then empty_deletes = empty_deletes + 1; return false, "rejected" end
+                cloud_rv[id] = nil
+                return true
+            end,
+        },
+        worker = {
+            busy = function() return active_task ~= nil end,
+            start = function(_self, opts) active_task = opts; return true, {} end,
+        },
+        scheduler = { scheduleIn = function() end, unschedule = function() end },
+        resolver = {
+            resolve = function(_doc, _book, item)
+                if item.text == "水" then return nil, "ambiguous_selection" end
+                return {
+                    bookId = "book", chapterUid = 1,
+                    range = item.text == "水&光" and "33-40" or "10-14",
+                    markText = item.text or "",
+                }
+            end,
+        },
+        is_online = function() return true end,
+        request_sync = function() end,
+        get_document = function() return { file = "/book.epub" } end,
+        get_book = function() return { book_id = "book", title = "Lifecycle Book" } end,
+        get_store = function() return {} end,
+        get_annotations = function() return {} end,
+        get_session = function() return 1 end,
+        now = function() return os.time() end,
+    }
+    local function finish_task()
+        assert(active_task)
+        local t = active_task
+        active_task = nil
+        local ok, val = pcall(t.task, { checkCancelled = function() end })
+        t.on_done({ ok = ok, value = val })
+    end
+    local function expire_backoff()
+        local raw = assert(helper.connect(path))
+        raw:exec("UPDATE local_annotation_outbox SET last_attempt_at=0")
+        raw:close()
+    end
+
+    -- P0-1A: highlight bm1 -> thought rv1 (reply lost -> unknown) -> Ignore ->
+    -- close/reopen/full snapshot/reconnect MUST produce 0 writes & 0 duplicates.
+    local a1 = {
+        page = "/body/DocFragment[1]/body/p[1]/text().0", pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[1]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[1]/text().8",
+        text = "水&光", datetime = "2026-12-30 14:00:01", drawer = "lighten",
+    }
+    assert(coord:capture("book", "/book.epub", { a1 }, { a1 }))
+    assert(coord:drain()); finish_task()
+    assert(count_map(cloud_bm) == 1 and count_map(cloud_rv) == 0)
+
+    a1.note = "note-v1"
+    lose_rv_reply = true
+    assert(coord:capture("book", "/book.epub", { a1 }, { a1 }))
+    assert(coord:drain()); finish_task()
+    lose_rv_reply = false
+    assert(db:localAnnotationStatus().unknown == 1 and count_map(cloud_rv) == 1)
+
+    local rev1 = assert(db:listAnnotationReview()[1])
+    assert(db:dismissAnnotationReview(rev1))
+    assert(#db:listAnnotationReview() == 0 and db:localAnnotationStatus().ignored == 1)
+
+    -- Simulate book close + reopen + full snapshot + reconnect + manual drain.
+    local rv_before = create_rv_calls
+    assert(coord:capture("book", "/book.epub", { a1 }, {}))
+    assert(coord:capture("book", "/book.epub", { a1 }, {}))
+    assert(not coord:drain() and create_rv_calls == rv_before
+        and count_map(cloud_rv) == 1 and db:localAnnotationStatus().ignored == 1,
+        "ignored thought re-queued or created duplicate on book reopen")
+    -- Also check rejected create -> Ignore -> reopen produces 0 writes, then
+    -- a real subsequent edit DOES re-queue and sync.
+    assert(coord:capture("book", "/book.epub", {}, {})) -- moves to delete_unknown
+    local del_ign = assert(db:listAnnotationReview()[1])
+    assert(db:dismissAnnotationReview(del_ign))
+    clear_map(cloud_bm)
+    clear_map(cloud_rv)
+
+    local a_rej = {
+        page = "/body/DocFragment[1]/body/p[2]/text().0", pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[2]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[2]/text().8",
+        text = "水&光", note = "rej-v1", datetime = "2026-12-30 14:00:02", drawer = "lighten",
+    }
+    reject_rv_create = true
+    assert(coord:capture("book", "/book.epub", { a_rej }, { a_rej }))
+    for _ = 1, 3 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    reject_rv_create = false
+    assert(db:localAnnotationStatus().rejected == 1)
+    assert(db:dismissAnnotationReview(assert(db:listAnnotationReview()[1])))
+    rv_before = create_rv_calls
+    assert(coord:capture("book", "/book.epub", { a_rej }, {}))
+    assert(not coord:drain() and create_rv_calls == rv_before
+        and db:localAnnotationStatus().ignored == 1,
+        "ignored rejected annotation re-uploaded on reopen without edit")
+    a_rej.note = "rej-v2"
+    assert(coord:capture("book", "/book.epub", { a_rej }, { a_rej }))
+    assert(coord:drain()); finish_task()
+    assert(db:localAnnotationStatus().synced == 1 and count_map(cloud_rv) == 1,
+        "real edit after ignoring rejected create did not upload")
+    assert(coord:capture("book", "/book.epub", {}, {}))
+    while coord:drain() do finish_task() end
+    clear_map(cloud_bm)
+    clear_map(cloud_rv)
+
+    -- P0-1B: highlight bm1 -> thought rv1 (reply lost -> unknown) -> Confirm ->
+    -- becomes confirmed_unlinked -> reopen/snapshot/reconnect = 0 writes & 0 dups.
+    local a2 = {
+        page = "/body/DocFragment[1]/body/p[3]/text().0", pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[3]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[3]/text().8",
+        text = "水&光", datetime = "2026-12-30 14:00:03", drawer = "lighten",
+    }
+    assert(coord:capture("book", "/book.epub", { a2 }, { a2 }))
+    assert(coord:drain()); finish_task()
+    a2.note = "confirm-v1"
+    lose_rv_reply = true
+    assert(coord:capture("book", "/book.epub", { a2 }, { a2 }))
+    assert(coord:drain()); finish_task()
+    lose_rv_reply = false
+    assert(db:confirmAnnotationReview(assert(db:listAnnotationReview()[1])))
+    assert(db:localAnnotationStatus().confirmed_unlinked == 1
+        and #db:listAnnotationReview() == 0)
+    rv_before = create_rv_calls
+    assert(coord:capture("book", "/book.epub", { a2 }, {}))
+    assert(not coord:drain() and create_rv_calls == rv_before
+        and count_map(cloud_rv) == 1,
+        "confirmed highlight->thought with unknown rv ID duplicated on reopen")
+    assert(coord:capture("book", "/book.epub", {}, {}))
+    assert(db:localAnnotationStatus().delete_unknown == 1)
+    assert(db:dismissAnnotationReview(assert(db:listAnnotationReview()[1])))
+    clear_map(cloud_bm)
+    clear_map(cloud_rv)
+
+    -- P0-2A & P0-2B & P0-2C: Brand-new create reply lost (remote_id = '')
+    local a3 = {
+        page = "/body/DocFragment[1]/body/p[4]/text().0", pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[4]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[4]/text().8",
+        text = "水&光", note = "p02-v1", datetime = "2026-12-30 14:00:04", drawer = "lighten",
+    }
+    lose_rv_reply = true
+    assert(coord:capture("book", "/book.epub", { a3 }, { a3 }))
+    assert(coord:drain()); finish_task()
+    lose_rv_reply = false
+    assert(db:localAnnotationStatus().unknown == 1 and count_map(cloud_rv) == 1)
+    -- Confirm without remote_id -> confirmed_unlinked
+    assert(db:confirmAnnotationReview(assert(db:listAnnotationReview()[1])))
+    assert(db:localAnnotationStatus().confirmed_unlinked == 1)
+    -- Reopen -> 0 writes
+    rv_before = create_rv_calls
+    assert(coord:capture("book", "/book.epub", { a3 }, {}))
+    assert(not coord:drain() and create_rv_calls == rv_before)
+    -- Scenario A: Edit v1 -> v2 -> enters unknown (unlinked_remote_modified),
+    -- 0 empty-ID deletes, never stuck in unrunnable replace_delete_pending.
+    a3.note = "p02-v2"
+    assert(coord:capture("book", "/book.epub", { a3 }, { a3 }))
+    assert(not coord:drain() and empty_deletes == 0
+        and db:localAnnotationStatus().unknown == 1
+        and db:localAnnotationStatus().replace_delete_pending == nil)
+    local mod_rev = assert(db:listAnnotationReview()[1])
+    assert(mod_rev.reason == "unlinked_remote_modified",
+        "expected unlinked_remote_modified, got " .. tostring(mod_rev.reason))
+    -- User confirms again -> confirmed_unlinked -> Scenario B: local delete ->
+    -- transitions to delete_unknown (row preserved, NEVER silently dropped!).
+    assert(db:confirmAnnotationReview(mod_rev))
+    assert(db:localAnnotationStatus().confirmed_unlinked == 1)
+    assert(coord:capture("book", "/book.epub", {}, {}))
+    assert(db:localAnnotationStatus().delete_unknown == 1
+        and #db:listAnnotationReview() == 1 and empty_deletes == 0,
+        "deleting confirmed_unlinked annotation silently dropped local tracking row")
+    -- Scenario C: Clicking Retry on empty-ID delete_unknown MUST refuse with
+    -- missing_remote_id and keep the row in delete_unknown!
+    local del_rev = assert(db:listAnnotationReview()[1])
+    local r_ok, r_err = db:retryAnnotationReview(del_rev)
+    assert(not r_ok and r_err == "missing_remote_id"
+        and db:localAnnotationStatus().delete_unknown == 1
+        and #db:listAnnotationReview() == 1,
+        "retryAnnotationReview deleted empty-ID delete_unknown row instead of refusing")
+    assert(db:confirmAnnotationReview(del_rev))
+    assert(next(db:localAnnotationStatus()) == nil)
+    clear_map(cloud_rv)
+
+    -- P0-4: Stale review dialog rejected when local content changes while state
+    -- remains 'unknown'.
+    local a4 = {
+        page = "/body/DocFragment[1]/body/p[5]/text().0", pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[5]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[5]/text().8",
+        text = "水&光", note = "v1", datetime = "2026-12-30 14:00:05", drawer = "lighten",
+    }
+    assert(coord:capture("book", "/book.epub", { a4 }, { a4 }))
+    assert(coord:drain()); finish_task()
+    a4.note = "v2"
+    lose_rv_reply = true
+    assert(coord:capture("book", "/book.epub", { a4 }, { a4 }))
+    assert(coord:drain()); finish_task()
+    lose_rv_reply = false
+    local stale_rec = assert(db:listAnnotationReview()[1])
+    assert(stale_rec.sync_state == "unknown" and stale_rec.note == "v2")
+    -- Local annotation updated to v3 while review dialog still displays v2.
+    a4.note = "v3"
+    assert(coord:capture("book", "/book.epub", { a4 }, { a4 }))
+    local c_ok, c_err = db:confirmAnnotationReview(stale_rec)
+    local rt_ok, rt_err = db:retryAnnotationReview(stale_rec)
+    local d_ok, d_err = db:dismissAnnotationReview(stale_rec)
+    assert(not c_ok and c_err == "state_changed"
+        and not rt_ok and rt_err == "state_changed"
+        and not d_ok and d_err == "state_changed"
+        and db:localAnnotationStatus().unknown == 1,
+        "stale review record showing v2 confirmed/acted on newer local v3")
+    local fresh_rec = assert(db:listAnnotationReview()[1])
+    assert(fresh_rec.note == "v3" and db:dismissAnnotationReview(fresh_rec))
+    assert(coord:capture("book", "/book.epub", {}, {}))
+    assert(db:dismissAnnotationReview(assert(db:listAnnotationReview()[1])))
+    clear_map(cloud_rv)
+
+    -- P1-2: Offline edit-and-revert deduplication (note v1->v2->v1 AND native
+    -- selection resize 水&光 -> 水 -> 水&光) must yield 0 creates & 0 deletes.
+    local a5 = {
+        page = "/body/DocFragment[1]/body/p[6]/text().0", pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[6]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[6]/text().8",
+        text = "水&光", note = "orig-v1", datetime = "2026-12-30 14:00:06", drawer = "lighten",
+    }
+    assert(coord:capture("book", "/book.epub", { a5 }, { a5 }))
+    assert(coord:drain()); finish_task()
+    assert(db:localAnnotationStatus().synced == 1)
+
+    local creates_before, deletes_before = create_rv_calls, remove_rv_calls
+    a5.note = "temp-v2"
+    assert(coord:capture("book", "/book.epub", { a5 }, { a5 }))
+    assert(db:localAnnotationStatus().update_pending == 1)
+    a5.note = "orig-v1"
+    assert(coord:capture("book", "/book.epub", { a5 }, { a5 }))
+    assert(db:localAnnotationStatus().synced == 1
+        and db:pendingOfflineBook(false, true) == nil
+        and not coord:drain()
+        and create_rv_calls == creates_before
+        and remove_rv_calls == deletes_before,
+        "offline note edit v1->v2->v1 still produced write requests")
+
+    -- Resize 水&光 -> 水 (ambiguous!) -> 水&光 (restored): 0 creates & 0 deletes.
+    local a5_short = {
+        page = "/body/DocFragment[1]/body/p[6]/text().0", pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[6]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[6]/text().2",
+        text = "水", note = "orig-v1", datetime = "2026-12-30 14:00:06", drawer = "lighten",
+    }
+    assert(coord:capture("book", "/book.epub", { a5_short }, { a5_short },
+        { { new_item = a5_short, old_item = a5 } }))
+    assert(db:localAnnotationStatus().update_pending == 1)
+    assert(coord:capture("book", "/book.epub", { a5 }, { a5 },
+        { { new_item = a5, old_item = a5_short } }))
+    assert(db:localAnnotationStatus().synced == 1
+        and db:pendingOfflineBook(false, true) == nil
+        and not coord:drain()
+        and create_rv_calls == creates_before
+        and remove_rv_calls == deletes_before,
+        "offline selection resize and restore still produced write requests")
+
+    -- Belt-and-suspenders: claimLocalAnnotationWork cancels redundant update_pending.
+    local raw = assert(helper.connect(path))
+    raw:exec("UPDATE local_annotation_outbox SET sync_state='update_pending', last_attempt_at=0")
+    raw:close()
+    assert(db:claimLocalAnnotationWork("test") == nil
+        and db:localAnnotationStatus().synced == 1,
+        "claimLocalAnnotationWork did not cancel redundant no-op update_pending")
+    assert(empty_deletes == 0 and remove_bm_calls >= 0)
+
+    SyncStatus.invalidateAccount(settings)
+    os.remove(path)
+    os.remove(path .. "-wal")
+    os.remove(path .. "-shm")
+end
+
+-- 15. v1.8.19 audit P0-3, P1-1 (A & B), P2-2: Real cross-version v1.8.18 (v8)
+-- and v1.8.19 (v9) -> v10 upgrades (pre-split native resize merge, poisoned
+-- remote_payload quarantine, legacy replacement_hash conversion) + 200-record
+-- cursor pagination & summary.
+do
+    local Crypto = require("weread.lib.crypto")
+    local unique = os.tmpname()
+    os.remove(unique)
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-v8-upgrade" } end
+            if key == "sync" then return { upload_annotations = true } end
+            return default
+        end,
+    }
+    local probe_db = LibraryDB:new(settings)
+    local db_path = probe_db:databasePath()
+
+    local function seed_v8_schema(raw)
+        raw:exec([[
+            CREATE TABLE local_annotation_snapshots (
+                book_id       TEXT NOT NULL,
+                document_path TEXT NOT NULL,
+                payload       TEXT NOT NULL,
+                updated_at    INTEGER NOT NULL,
+                sync_state    TEXT NOT NULL DEFAULT 'local_pending',
+                PRIMARY KEY (book_id, document_path)
+            ) WITHOUT ROWID;
+            CREATE TABLE local_annotation_outbox (
+                local_id            TEXT PRIMARY KEY,
+                book_id             TEXT NOT NULL,
+                document_path       TEXT NOT NULL,
+                kind                TEXT NOT NULL,
+                payload             TEXT NOT NULL,
+                upload_payload      TEXT NOT NULL DEFAULT '',
+                remote_payload      TEXT NOT NULL DEFAULT '',
+                present             INTEGER NOT NULL DEFAULT 1,
+                sync_state          TEXT NOT NULL,
+                remote_id           TEXT NOT NULL DEFAULT '',
+                remote_kind         TEXT NOT NULL DEFAULT '',
+                replacement_id      TEXT NOT NULL DEFAULT '',
+                replacement_kind    TEXT NOT NULL DEFAULT '',
+                replacement_hash    TEXT NOT NULL DEFAULT '',
+                replacement_payload TEXT NOT NULL DEFAULT '',
+                reject_count        INTEGER NOT NULL DEFAULT 0,
+                reject_hash         TEXT NOT NULL DEFAULT '',
+                created_at          INTEGER NOT NULL,
+                updated_at          INTEGER NOT NULL,
+                last_attempt_at     INTEGER NOT NULL DEFAULT 0,
+                last_error          TEXT NOT NULL DEFAULT '',
+                claim_token         TEXT NOT NULL DEFAULT '',
+                claimed_at          INTEGER NOT NULL DEFAULT 0
+            );
+        ]])
+    end
+
+    -- Compute exact v1.8.18 legacy hash (includes pageno, color, datetime, local_id).
+    local function v18_canonical(v)
+        if type(v) ~= "table" then return type(v) .. ":" .. tostring(v) end
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        local parts = {}
+        for _, k in ipairs(keys) do
+            parts[#parts + 1] = v18_canonical(k) .. "=" .. v18_canonical(v[k])
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    local function v18_hash(kind, tbl)
+        local sem = {}
+        for k, v in pairs(tbl) do
+            if k ~= "upload" and k ~= "upload_error" then sem[k] = v end
+        end
+        return Crypto.sha256_hex(kind .. "\31" .. v18_canonical(sem)):sub(1, 32)
+    end
+
+    local json = require("json")
+    local raw = assert(helper.connect(db_path))
+    seed_v8_schema(raw)
+    local ins = raw:prepare([[
+        INSERT INTO local_annotation_outbox
+            (local_id, book_id, document_path, kind, payload, upload_payload,
+             remote_payload, present, sync_state, remote_id, remote_kind,
+             replacement_id, replacement_kind, replacement_hash,
+             replacement_payload, created_at, updated_at, last_error)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ]])
+    -- P0-3 Scenario 1: v1.8.18 split resize where new selection failed localization.
+    ins:reset():bind(
+        "ko:split1-old", "book", "/b.epub", "thought",
+        json.encode({ pos0 = "/body/DocFragment[1]/body/p[1]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[1]/text().8", text = "水&光",
+            note = "s1", datetime = "2026-12-30 09:00:01", drawer = "lighten", kind = "thought" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-40", markText = "水&光" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-40", markText = "水&光" }),
+        0, "delete_pending", "rv-s1", "thought", "", "", "", "", 1, 1, ""
+    ):step()
+    ins:reset():bind(
+        "ko:split1-new", "book", "/b.epub", "thought",
+        json.encode({ pos0 = "/body/DocFragment[1]/body/p[1]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[1]/text().2", text = "水",
+            note = "s1", datetime = "2026-12-30 09:00:01", drawer = "lighten", kind = "thought" }),
+        "", "", 1, "local_only", "", "", "", "", "", "", 1, 2, "ambiguous_selection"
+    ):step()
+    -- P0-3 Scenario 2: v1.8.18 split resize where new creation will be rejected 3x.
+    ins:reset():bind(
+        "ko:split2-old", "book", "/b.epub", "thought",
+        json.encode({ pos0 = "/body/DocFragment[1]/body/p[2]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[2]/text().8", text = "水&光",
+            note = "s2-rej", datetime = "2026-12-30 09:00:02", drawer = "lighten", kind = "thought" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-40", markText = "水&光" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-40", markText = "水&光" }),
+        0, "delete_pending", "rv-s2", "thought", "", "", "", "", 1, 3, ""
+    ):step()
+    ins:reset():bind(
+        "ko:split2-new", "book", "/b.epub", "thought",
+        json.encode({ pos0 = "/body/DocFragment[1]/body/p[2]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[2]/text().2", text = "水",
+            note = "s2-rej", datetime = "2026-12-30 09:00:02", drawer = "lighten", kind = "thought" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-34", markText = "水" }),
+        "", 1, "local_only", "", "", "", "", "", "", 1, 4, ""
+    ):step()
+    -- P0-3 Scenario 3: v1.8.18 split resize where new creation succeeds (ADD -> DEL).
+    ins:reset():bind(
+        "ko:split3-old", "book", "/b.epub", "thought",
+        json.encode({ pos0 = "/body/DocFragment[1]/body/p[3]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[3]/text().8", text = "水&光",
+            note = "s3-ok", datetime = "2026-12-30 09:00:03", drawer = "lighten", kind = "thought" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-40", markText = "水&光" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-40", markText = "水&光" }),
+        0, "delete_pending", "rv-s3", "thought", "", "", "", "", 1, 5, ""
+    ):step()
+    ins:reset():bind(
+        "ko:split3-new", "book", "/b.epub", "thought",
+        json.encode({ pos0 = "/body/DocFragment[1]/body/p[3]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[3]/text().2", text = "水",
+            note = "s3-ok", datetime = "2026-12-30 09:00:03", drawer = "lighten", kind = "thought" }),
+        json.encode({ bookId = "book", chapterUid = 1, range = "33-34", markText = "水" }),
+        "", 1, "local_only", "", "", "", "", "", "", 1, 6, ""
+    ):step()
+    -- P0-3 Scenario 4: Ambiguous 2-old + 1-new same datetime -> quarantine old rows.
+    for i = 1, 2 do
+        ins:reset():bind(
+            "ko:split4-old-" .. i, "book", "/b.epub", "thought",
+            json.encode({ pos0 = "/body/DocFragment[1]/body/p[4]/text()." .. i,
+                pos1 = "/body/DocFragment[1]/body/p[4]/text().9", text = "abc",
+                note = "amb" .. i, datetime = "2026-12-30 09:00:04", drawer = "lighten", kind = "thought" }),
+            json.encode({ bookId = "book", chapterUid = 1, range = "1-9", markText = "abc" }),
+            json.encode({ bookId = "book", chapterUid = 1, range = "1-9", markText = "abc" }),
+            0, "delete_pending", "rv-s4-" .. i, "thought", "", "", "", "", 1, 6 + i, ""
+        ):step()
+    end
+    ins:reset():bind(
+        "ko:split4-new", "book", "/b.epub", "thought",
+        json.encode({ pos0 = "/body/DocFragment[1]/body/p[4]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[4]/text().3", text = "a",
+            note = "amb", datetime = "2026-12-30 09:00:04", drawer = "lighten", kind = "thought" }),
+        "", "", 1, "local_only", "", "", "", "", "", "", 1, 9, "ambiguous_selection"
+    ):step()
+    -- P1-1A: v1.8.17 -> v1.8.18 poisoned remote_payload (update_pending & re-edited replace).
+    local poisoned_80 = json.encode({ bookId = "book", chapterUid = 1, range = "80-83", markText = "new" })
+    ins:reset():bind(
+        "ko:p11a-upd", "book", "/b.epub", "thought",
+        json.encode({ id = "p11a-upd", text = "new", note = "n2", drawer = "lighten", kind = "thought" }),
+        poisoned_80, poisoned_80, 1, "update_pending", "rv-p11a-1", "thought",
+        "", "", "", "", 1, 10, ""
+    ):step()
+    local poisoned_90 = json.encode({ bookId = "book", chapterUid = 1, range = "90-95", markText = "newer" })
+    ins:reset():bind(
+        "ko:p11a-rep", "book", "/b.epub", "thought",
+        json.encode({ id = "p11a-rep", text = "newer", note = "n3", drawer = "lighten", kind = "thought" }),
+        poisoned_90, poisoned_90, 1, "replace_delete_pending", "rv-p11a-2", "thought",
+        "rv-p11a-2-rep", "thought", "stale-v18-hash-from-80-83", poisoned_90, 1, 11, ""
+    ):step()
+    -- P1-1B: v1.8.18 unedited replace_delete_pending with legacy v18 replacement_hash.
+    local rep_unedited_tbl = {
+        id = "p11b-unedited", page = "p1", pageno = 13, color = "yellow",
+        text = "old", note = "v2-same", datetime = "2026-12-30 08:00:00",
+        drawer = "lighten", kind = "thought", local_id = "ko:p11b-unedited",
+    }
+    local rep_unedited_payload = json.encode({ bookId = "book", chapterUid = 1, range = "40-44", markText = "old" })
+    ins:reset():bind(
+        "ko:p11b-unedited", "book", "/b.epub", "thought",
+        json.encode(rep_unedited_tbl), rep_unedited_payload, rep_unedited_payload,
+        1, "replace_delete_pending", "rv-p11b-old", "thought",
+        "rv-p11b-new", "thought", v18_hash("thought", rep_unedited_tbl),
+        rep_unedited_payload, 1, 12, ""
+    ):step()
+    ins:close()
+    raw:exec("PRAGMA user_version = 8")
+    raw:close()
+
+    local db = LibraryDB:new(settings)
+    local req_log, active_task = {}, nil
+    local coord = OfflineAnnotations:new{
+        library_db = db,
+        settings = settings,
+        client = {
+            add_private_review = function(_self, payload)
+                if payload.content == "s2-rej" then
+                    req_log[#req_log + 1] = "REJECT:" .. payload.content
+                    return nil, "rejected"
+                end
+                req_log[#req_log + 1] = "ADD:" .. payload.content .. ":" .. payload.range
+                return "rv-created-" .. #req_log
+            end,
+            remove_private_review = function(_self, id, payload)
+                req_log[#req_log + 1] = "DEL:" .. tostring(id) .. ":" .. tostring(payload and payload.range or "")
+                return true
+            end,
+        },
+        worker = {
+            busy = function() return active_task ~= nil end,
+            start = function(_self, opts) active_task = opts; return true, {} end,
+        },
+        scheduler = { scheduleIn = function() end, unschedule = function() end },
+        resolver = { resolve = function() return nil, "unused" end },
+        is_online = function() return true end,
+        request_sync = function() end,
+        get_document = function() return nil end,
+        get_book = function() return nil end,
+        get_store = function() return {} end,
+        now = function() return os.time() end,
+    }
+    local function finish_task()
+        assert(active_task)
+        local t = active_task
+        active_task = nil
+        local ok, val = pcall(t.task, { checkCancelled = function() end })
+        t.on_done({ ok = ok, value = val })
+    end
+    for _ = 1, 10 do
+        local h = assert(helper.connect(db_path))
+        h:exec("UPDATE local_annotation_outbox SET last_attempt_at=0")
+        h:close()
+        if not coord:drain() then break end
+        finish_task()
+    end
+
+    local joined = table.concat(req_log, " ")
+    -- P0-3 assertions:
+    assert(not joined:find("DEL:rv-s1", 1, true),
+        "P0-3 Scenario 1 deleted cloud original rv-s1 despite localization failure: " .. joined)
+    assert(not joined:find("DEL:rv-s2", 1, true),
+        "P0-3 Scenario 2 deleted cloud original rv-s2 despite 3x create rejection: " .. joined)
+    local add_s3 = assert(joined:find("ADD:s3-ok:33-34", 1, true),
+        "P0-3 Scenario 3 did not create resized note: " .. joined)
+    local del_s3 = assert(joined:find("DEL:rv-s3:33-40", 1, true),
+        "P0-3 Scenario 3 did not delete old rv-s3 with original range 33-40: " .. joined)
+    assert(add_s3 < del_s3,
+        "P0-3 Scenario 3 deleted old rv-s3 BEFORE creating resized version: " .. joined)
+    assert(not joined:find("DEL:rv-s4", 1, true),
+        "P0-3 Scenario 4 deleted ambiguous split originals: " .. joined)
+    -- P1-1A assertions:
+    assert(not joined:find("DEL:rv-p11a", 1, true),
+        "P1-1A sent poisoned v1.8.18 delete coordinates: " .. joined)
+    -- P1-1B assertions:
+    assert(joined:find("DEL:rv-p11b-old:40-44", 1, true)
+        and not joined:find("ADD:v2-same", 1, true)
+        and not joined:find("DEL:rv-p11b-new", 1, true),
+        "P1-1B unedited v1.8.18 replacement duplicated create/delete after upgrade: " .. joined)
+
+    -- Verify review reasons for quarantined rows.
+    local reviews = db:listAnnotationReview()
+    local by_id = {}
+    for _, r in ipairs(reviews) do by_id[r.local_id] = r end
+    assert(by_id["ko:p11a-upd"] and by_id["ko:p11a-upd"].reason == "legacy_remote_payload_unverified")
+    assert(by_id["ko:p11a-rep"] and by_id["ko:p11a-rep"].reason == "legacy_remote_payload_unverified")
+    assert(by_id["ko:split4-old-1"] and by_id["ko:split4-old-1"].reason == "legacy_split_ambiguous")
+    assert(by_id["ko:split4-old-2"] and by_id["ko:split4-old-2"].reason == "legacy_split_ambiguous")
+    assert(by_id["ko:split2-new"] and by_id["ko:split2-new"].sync_state == "rejected")
+
+    -- P2-2: Verify SQLite cursor pagination & summary on 200 review records.
+    local bulk = assert(helper.connect(db_path))
+    bulk:exec("DELETE FROM local_annotation_outbox")
+    bulk:exec("BEGIN")
+    local bins = bulk:prepare([[
+        INSERT INTO local_annotation_outbox
+            (local_id, book_id, document_path, kind, payload, upload_payload,
+             present, sync_state, remote_id, remote_kind, created_at, updated_at, last_error)
+        VALUES (?,?,?,?,?,?,1,'unknown','','',?,?, 'unknown')
+    ]])
+    for i = 1, 200 do
+        bins:reset():bind(
+            string.format("ko:bulk-%03d", i), "book-200", "/b200.epub", "thought",
+            json.encode({ text = "t" .. i, note = "n" .. i, drawer = "lighten", kind = "thought" }),
+            "", i, 1000 + i
+        ):step()
+    end
+    bins:close()
+    bulk:exec("COMMIT")
+    bulk:close()
+
+    local summary = db:listAnnotationReviewSummary(3)
+    assert(#summary == 1 and summary[1].book_id == "book-200"
+        and summary[1].total == 200 and #summary[1].records == 3
+        and summary[1].records[1].local_id == "ko:bulk-200",
+        "listAnnotationReviewSummary did not cap preview rows while reporting total=200")
+    local r1, pos1, tot1 = db:annotationReviewPage(nil, "first")
+    assert(r1 and r1.local_id == "ko:bulk-200" and pos1 == 1 and tot1 == 200)
+    local r2, pos2, tot2 = db:annotationReviewPage(r1, "next")
+    assert(r2 and r2.local_id == "ko:bulk-199" and pos2 == 2 and tot2 == 200)
+    local r1_back, pos1_back = db:annotationReviewPage(r2, "previous")
+    assert(r1_back and r1_back.local_id == "ko:bulk-200" and pos1_back == 1)
+    assert(db:dismissAnnotationReview(r2))
+    local r3, pos3, tot3 = db:annotationReviewPage(r2, "next")
+    assert(r3 and r3.local_id == "ko:bulk-198" and pos3 == 2 and tot3 == 199,
+        "cursor pagination after dismissing middle record returned wrong successor")
+
+    SyncStatus.invalidateAccount(settings)
+    os.remove(db_path)
+    os.remove(db_path .. "-wal")
+    os.remove(db_path .. "-shm")
+
+    -- P1-1A 3-hop path: v1.8.17 -> v1.8.18 -> v1.8.19 (Schema v9) -> v1.8.20 (v10)
+    -- quarantines poisoned remote_payload (remote_content_hash == '') while
+    -- keeping a healthy v1.8.19 edited thought (remote_content_hash ~= '') runnable.
+    local settings_v9 = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-v9-upgrade" } end
+            if key == "sync" then return { upload_annotations = true } end
+            return default
+        end,
+    }
+    local probe_v9 = LibraryDB:new(settings_v9)
+    local path_v9 = probe_v9:databasePath()
+    local raw_v9 = assert(helper.connect(path_v9))
+    seed_v8_schema(raw_v9)
+    raw_v9:exec("ALTER TABLE local_annotation_outbox ADD COLUMN remote_content_hash TEXT NOT NULL DEFAULT ''")
+    local ins_v9 = raw_v9:prepare([[
+        INSERT INTO local_annotation_outbox
+            (local_id, book_id, document_path, kind, payload, upload_payload,
+             remote_payload, remote_content_hash, present, sync_state, remote_id,
+             remote_kind, created_at, updated_at, last_error)
+        VALUES (?,?,?,?,?,?,?,?,1,'update_pending',?, 'thought', 1, ?, '')
+    ]])
+    ins_v9:reset():bind(
+        "ko:v9-poisoned", "book", "/b.epub", "thought",
+        json.encode({ id = "v9-poisoned", text = "new", note = "n2", drawer = "lighten", kind = "thought" }),
+        poisoned_80, poisoned_80, "", "rv-v9-bad", 1
+    ):step()
+    ins_v9:reset():bind(
+        "ko:v9-healthy", "book", "/b.epub", "thought",
+        json.encode({ id = "v9-healthy", text = "same", note = "n2", drawer = "lighten", kind = "thought" }),
+        poisoned_80, poisoned_80, "verified-v19-hash-v1", "rv-v9-ok", 2
+    ):step()
+    ins_v9:close()
+    raw_v9:exec("PRAGMA user_version = 9")
+    raw_v9:close()
+
+    local db_v9 = LibraryDB:new(settings_v9)
+    local st_v9 = db_v9:localAnnotationStatus()
+    assert(st_v9.unknown == 1 and st_v9.update_pending == 1,
+        "v9->v10 upgrade failed to quarantine poisoned v1.8.18 row or broke healthy v1.8.19 row")
+    local rev_v9 = db_v9:listAnnotationReview()
+    assert(#rev_v9 == 1 and rev_v9[1].local_id == "ko:v9-poisoned"
+        and rev_v9[1].reason == "legacy_remote_payload_unverified")
+    local work_v9 = db_v9:nextLocalAnnotationWork()
+    assert(work_v9 and work_v9.local_id == "ko:v9-healthy")
+
+    SyncStatus.invalidateAccount(settings_v9)
+    os.remove(path_v9)
+    os.remove(path_v9 .. "-wal")
+    os.remove(path_v9 .. "-shm")
 end
 
 helper.cleanup()
