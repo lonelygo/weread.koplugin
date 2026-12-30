@@ -14,6 +14,7 @@ OfflineAnnotations.__index = OfflineAnnotations
 -- serial worker slot. Keep the 64 MiB default for downloads and larger jobs.
 local ANNOTATION_MIN_AVAILABLE_KB = 32 * 1024
 local SOURCE_REPAIR_CHAPTER_LIMIT = 1
+local MAX_ANNOTATION_REJECTIONS = 3
 
 local function copy(value)
     if type(value) ~= "table" then return value end
@@ -390,6 +391,7 @@ function OfflineAnnotations:status()
         unknown = (counts.unknown or 0)
             + (counts.delete_unknown or 0)
             + (counts.replace_delete_unknown or 0),
+        rejected = counts.rejected or 0,
     }
 end
 
@@ -492,6 +494,9 @@ local function perform(client, row)
         }
     end
     if row.sync_state == "delete_pending" then
+        if tostring(row.remote_id or "") == "" then
+            return { action = "delete", accepted = false, reason = "unknown" }
+        end
         local removed, reason = remove_annotation(
             client, row.remote_kind, row.remote_id, row.upload)
         return { action = "delete", accepted = removed == true, reason = reason }
@@ -533,7 +538,7 @@ function OfflineAnnotations:_finish(row, result)
             last_error = result and result.error or "worker_no_result",
         })
         logger.warn("annotation upload result unknown:", "local_id=", row.local_id)
-        return 1
+        return 1, false
     end
 
     local acknowledged = false
@@ -542,6 +547,8 @@ function OfflineAnnotations:_finish(row, result)
             sync_state = "synced",
             remote_id = outcome.remote_id,
             remote_kind = row.kind,
+            submitted_hash = row.content_hash,
+            reject_count = 0,
         })
     elseif outcome.action == "delete" and outcome.accepted then
         acknowledged = self.library_db:updateLocalAnnotationWork(row, { delete = true })
@@ -552,39 +559,71 @@ function OfflineAnnotations:_finish(row, result)
                 remote_id = outcome.replacement_id,
                 remote_kind = row.kind,
                 replacement_id = "",
+                replacement_kind = "",
+                replacement_hash = "",
+                submitted_hash = row.content_hash,
+                reject_count = 0,
             })
         else
             self.library_db:updateLocalAnnotationWork(row, {
                 sync_state = outcome.reason == "unknown"
                     and "replace_delete_unknown" or "replace_delete_pending",
                 replacement_id = outcome.replacement_id,
+                replacement_kind = row.kind,
+                replacement_hash = row.content_hash,
+                reject_count = 0,
                 last_error = outcome.reason,
             })
         end
     elseif outcome.action == "replace_delete" and outcome.accepted then
+        local actual_kind = type(row.replacement_kind) == "string"
+            and row.replacement_kind ~= "" and row.replacement_kind or row.kind
+        local submitted_hash = type(row.replacement_hash) == "string"
+            and row.replacement_hash ~= "" and row.replacement_hash or row.content_hash
         acknowledged = self.library_db:updateLocalAnnotationWork(row, {
             sync_state = "synced",
             remote_id = outcome.replacement_id,
-            remote_kind = row.kind,
+            remote_kind = actual_kind,
             replacement_id = "",
+            replacement_kind = "",
+            replacement_hash = "",
+            submitted_hash = submitted_hash,
+            reject_count = 0,
         })
     else
-        local ambiguous = outcome.reason == "unknown"
-        local state = ambiguous and unknown_state_for(row, outcome.action)
-            or row.original_state or row.sync_state
+        local reason = outcome.reason or "rejected"
+        local ambiguous = reason == "unknown"
+        local retryable_transient = reason == "authentication_required"
+            or reason == "service_busy"
+        local state = row.original_state or row.sync_state
+        local reject_count = tonumber(row.reject_count) or 0
+        local rejected_held = false
+        if ambiguous then
+            state = unknown_state_for(row, outcome.action)
+        elseif not retryable_transient then
+            reject_count = reject_count + 1
+            if reject_count >= MAX_ANNOTATION_REJECTIONS then
+                state = "rejected"
+                rejected_held = true
+            end
+        end
         self.library_db:updateLocalAnnotationWork(row, {
             sync_state = state,
-            last_error = outcome.reason or "rejected",
+            reject_count = reject_count,
+            last_error = reason,
         })
         if ambiguous then
             logger.warn("annotation upload result unknown:", "local_id=", row.local_id)
+        elseif rejected_held then
+            logger.warn("annotation upload held after repeated refusal:",
+                "local_id=", row.local_id, "reason=", tostring(reason))
         end
-        return ambiguous and 1 or 60
+        return (ambiguous or rejected_held) and 1 or 60, rejected_held
     end
     if acknowledged then
         require("weread.lib.sync_status").noteAck(self, self.now())
     end
-    return 1
+    return 1, false
 end
 
 function OfflineAnnotations:wake(live_book_id)
@@ -634,11 +673,12 @@ function OfflineAnnotations:wake(live_book_id)
     self:_cancel_retry()
     local launching, synchronous_result = true, nil
     local function finish_request(result)
-        local delay = self:_finish(row, result)
+        local delay, rejected_held = self:_finish(row, result)
         local value = result and result.ok and result.value or nil
         self:_release_gate(lease_or_reason, {
             accepted = type(value) == "table" and value.accepted == true,
             write_attempted = true,
+            rejected_held = rejected_held == true,
             error_kind = annotation_error_kind(result, value),
             error = not (result and result.ok) and result.error
                 or (type(value) == "table" and value.reason or nil),

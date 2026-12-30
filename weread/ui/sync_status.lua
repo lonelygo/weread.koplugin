@@ -37,9 +37,11 @@ local function summary(status)
         if status.pending_progress > 0 then
             parts[#parts + 1] = T(_("book progress: %1"), status.pending_progress)
         end
-        if (status.review_time_count or 0) > 0 or (status.unknown_annotations or 0) > 0 then
-            parts[#parts + 1] = T(_("to review: %1"),
-                (status.review_time_count or 0) + (status.unknown_annotations or 0))
+        local review_count = (status.review_time_count or 0)
+            + (status.unknown_annotations or 0)
+            + (status.rejected_annotations or 0)
+        if review_count > 0 then
+            parts[#parts + 1] = T(_("to review: %1"), review_count)
         end
         return T(_("Pending %1"), table.concat(parts, " · "))
     end
@@ -107,9 +109,11 @@ function M:showManualSyncResult(reason, status)
             message = message .. "\n" .. summary(status)
         end
     end
-    if (status.review_time_count or 0) > 0 or (status.unknown_annotations or 0) > 0 then
-        message = message .. "\n" .. T(_("Records waiting for review: %1"),
-            (status.review_time_count or 0) + (status.unknown_annotations or 0))
+    local review_count = (status.review_time_count or 0)
+        + (status.unknown_annotations or 0)
+        + (status.rejected_annotations or 0)
+    if review_count > 0 then
+        message = message .. "\n" .. T(_("Records waiting for review: %1"), review_count)
     end
     if (status.unlocated_annotations or 0) > 0 then
         message = message .. "\n" .. T(_("%1 annotations still need a text location."), status.unlocated_annotations)
@@ -154,8 +158,13 @@ local function details(status, db)
             status.unknown_seconds, status.unknown_annotations)
         lines[#lines + 1] = _("Check these records in WeRead.")
     end
-    if (status.rejected_seconds or 0) > 0 then
-        lines[#lines + 1] = T(_("Rejected reading time: %1 s"), status.rejected_seconds)
+    if (status.rejected_seconds or 0) > 0 or (status.rejected_annotations or 0) > 0 then
+        if (status.rejected_seconds or 0) > 0 then
+            lines[#lines + 1] = T(_("Rejected reading time: %1 s"), status.rejected_seconds)
+        end
+        if (status.rejected_annotations or 0) > 0 then
+            lines[#lines + 1] = T(_("Rejected annotations: %1"), status.rejected_annotations)
+        end
         lines[#lines + 1] = _("Rejected records will not block newer uploads.")
     end
     if db and (status.pending_seconds or 0) > 0 then
@@ -566,7 +575,8 @@ function M:showPendingSyncReview()
     end
     local held = status.review_time_count or 0
     if held > 0 and (status.pending_seconds or 0) == 0 and (status.pending_annotations or 0) == 0
-        and (status.pending_progress or 0) == 0 and (status.unknown_annotations or 0) == 0 then
+        and (status.pending_progress or 0) == 0 and (status.unknown_annotations or 0) == 0
+        and (status.rejected_annotations or 0) == 0 then
         self:showReadTimeReview(nil, 1)
         return
     end
@@ -590,6 +600,9 @@ function M:showPendingSyncReview()
     end
     if (status.unknown_annotations or 0) > 0 then
         lines[#lines + 1] = T(_("WeRead has not confirmed %1 annotations. Check them in WeRead."), status.unknown_annotations)
+    end
+    if (status.rejected_annotations or 0) > 0 then
+        lines[#lines + 1] = T(_("WeRead rejected %1 annotations. Edit or remove them to retry."), status.rejected_annotations)
     end
     if (status.pending_seconds or 0) > 0 then
         lines[#lines + 1] = lastReceiptText(self.library_db)

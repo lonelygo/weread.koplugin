@@ -8,13 +8,25 @@ package.preload["weread.lib.book_reviews"] = function()
 end
 package.preload["weread.ui.book_reviews_view"] = empty_module
 package.preload["ui/widget/buttondialog"] = empty_module
-package.preload["ui/widget/confirmbox"] = empty_module
+local shown_confirm
+package.preload["ui/widget/confirmbox"] = function()
+    return {
+        new = function(_self, opts)
+            shown_confirm = opts
+            return opts
+        end,
+    }
+end
 package.preload["ui/widget/infomessage"] = empty_module
 package.preload["ui/widget/inputdialog"] = empty_module
 package.preload["ui/widget/progressbardialog"] = empty_module
 package.preload["ui/widget/textviewer"] = empty_module
 package.preload["ui/uimanager"] = function()
-    return { scheduleIn = function(_self, _delay, callback) callback() end }
+    return {
+        scheduleIn = function(_self, _delay, callback) callback() end,
+        show = function() end,
+        close = function() end,
+    }
 end
 package.preload["weread.lib.logger"] = function()
     return { info = function() end, warn = function() end, err = function() end }
@@ -115,6 +127,7 @@ local host = {
     runOnlineTask = function(_self, _label, callback) callback() return true end,
     showBusy = function() end,
     closeBusy = function() end,
+    safeCallback = function(_self, _label, fn) return fn end,
     client = {},
     ui = {},
     closeWeReadUI = function() end,
@@ -214,6 +227,70 @@ expect(host:openProgressTargetChapter(partial, partial.chapters[2]) == true,
     "openProgressTargetChapter did not open incremental reader from closed state")
 expect(opened_path == "/cache/offline.epub" and partial.active_chapter_uid == "2",
     "openProgressTargetChapter opened raw chapter cache instead of incremental EPUB")
+
+-- P1-4A: Busy downloader returning false cancels pending cross-chapter jump
+-- immediately (and auth failure returning false after on_complete cancels only once).
+local cancel_reasons = {}
+host.progress_sync = {
+    cancel_pending_jump = function(_self, reason)
+        cancel_reasons[#cancel_reasons + 1] = reason
+        return true
+    end,
+}
+host.downloader = {
+    start = function() return false end,
+}
+shown_confirm = nil
+expect(host:openProgressTargetChapter(partial, partial.chapters[3]) == true,
+    "uncached progress target chapter did not show confirmation")
+assert(shown_confirm and shown_confirm.ok_callback)
+shown_confirm.ok_callback()
+expect(#cancel_reasons == 1
+        and cancel_reasons[1] == "target_chapter_download_unavailable",
+    "busy downloader start failure left pending jump active")
+
+cancel_reasons = {}
+host.downloader = {
+    start = function(_self, _book, _chapters, _suffix, opts)
+        opts.on_complete(false, "authentication_required")
+        return false
+    end,
+}
+shown_confirm = nil
+expect(host:openProgressTargetChapter(partial, partial.chapters[3]) == true)
+shown_confirm.ok_callback()
+expect(#cancel_reasons == 1 and cancel_reasons[1] == "authentication_required",
+    "sync on_complete + return false double-cancelled pending jump")
+
+-- P1-4B: Missing TOC XPointer after incremental reload fails cleanly instead
+-- of silently succeeding and causing a reload loop.
+local failed_jumps = {}
+host.progress_sync.fail_pending_jump = function(_self, book_id, reason, uid)
+    failed_jumps[#failed_jumps + 1] = { book_id = book_id, reason = reason, uid = uid }
+    return true
+end
+host.ui.document = {
+    file = "/cache/offline.epub",
+    getToc = function() return { { xpointer = "chapter-2" } } end,
+}
+local sync_ok, sync_err = host:openProgressTargetChapter(partial, partial.chapters[4])
+expect(sync_ok == false and sync_err == "target_chapter_jump_failed",
+    "missing XPointer after sync reload did not return target_chapter_jump_failed")
+
+local deferred_after_open
+host.ui.reloadDocument = function(self, after_close, _seamless, after_open)
+    after_close()
+    deferred_after_open = function() after_open(self) end
+end
+expect(host:openProgressTargetChapter(partial, partial.chapters[4]) == true)
+deferred_after_open()
+expect(#failed_jumps == 1 and failed_jumps[1].reason == "target_chapter_jump_failed",
+    "missing XPointer after async reload did not call fail_pending_jump")
+host.ui.reloadDocument = function(self, after_close, _seamless, after_open)
+    after_close()
+    after_open(self)
+end
+host.ui.document = nil
 
 partial.full_path = "/cache/full.epub"
 existing_paths[partial.full_path] = true

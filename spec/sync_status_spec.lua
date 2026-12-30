@@ -318,6 +318,24 @@ local heavy_plugin = {
     },
 }
 assert(SyncStatus.get(heavy_plugin).state == "idle")
+
+-- Rejected annotations surface as review status for user inspection.
+local rejected_ann_plugin = {
+    settings = heavy_settings,
+    library_db = {
+        accountKey = function() return "heavy-rejected" end,
+        offlineStatus = function()
+            return { available = true, annotations = { rejected = 2 } }
+        end,
+    },
+}
+SyncStatus.invalidate(heavy_settings)
+local rejected_ann_status = SyncStatus.get(rejected_ann_plugin)
+assert(rejected_ann_status.state == "review"
+    and rejected_ann_status.rejected_annotations == 2,
+    "rejected annotations did not surface as review status")
+SyncStatus.invalidate(heavy_settings)
+assert(SyncStatus.get(heavy_plugin).state == "idle")
 heavy_values.books = {}
 collectgarbage("collect")
 collectgarbage("collect")

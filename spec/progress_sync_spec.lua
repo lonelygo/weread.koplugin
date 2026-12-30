@@ -929,6 +929,56 @@ test("cancelling target chapter download clears the pending jump", function()
     eq(f.sync:status().verified, false, "reporting stays gated")
 end)
 
+test("repeated cross-chapter reload failures stop looping and notify jump_failed", function()
+    local f = fixture({
+        bookId = "book",
+        progress = 25,
+        chapterUid = 22,
+        chapterIdx = 2,
+        chapterOffset = 150,
+        updateTime = 10,
+    })
+    local reloads = 0
+    f.sync.get_file_context = function()
+        return 1, chapters[1], false
+    end
+    f.sync.open_chapter = function()
+        reloads = reloads + 1
+        return true
+    end
+    f.document.page = 50
+    f.sync:on_reader_ready()
+    f.drain()
+    f.choices[1].use_remote()
+    eq(reloads, 1, "initial chapter switch requested reload once")
+    eq(f.values.books.book.pending_remote_position.chapter_uid, 22,
+        "pending_remote_position saved for cross-chapter jump")
+
+    -- Simulate reopens that stay on chapter 1 (e.g. missing TOC XPointer).
+    for _ = 1, 2 do
+        f.sync.pending_jump = nil
+        f.sync:on_reader_ready()
+        f.drain()
+    end
+    eq(reloads, 2, "failed cross-chapter jump exceeded bounded reload cap")
+    eq(f.values.books.book.pending_remote_position, nil,
+        "persisted pending_remote_position was not cleared after repeated jump failure")
+    eq(f.values.books.book.last_sync_error, "target_chapter_jump_failed",
+        "jump failure error was not persisted")
+    local saw_jump_failed = false
+    for _, item in ipairs(f.notifications) do
+        if item.code == "jump_failed" then saw_jump_failed = true end
+    end
+    eq(saw_jump_failed, true, "jump_failed notification was not emitted")
+    -- Additional reopens no longer trigger reloads.
+    for _ = 1, 2 do
+        f.sync.pending_jump = nil
+        f.sync:on_reader_ready()
+        f.drain()
+    end
+    eq(reloads, 2, "subsequent reopens resumed chapter reload loop")
+end)
+
 test("automatic hooks stay disabled when flags are absent", function()
     local f = fixture({
         bookId = "book",

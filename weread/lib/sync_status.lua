@@ -75,6 +75,7 @@ local function offline_work(offline)
     return (tonumber(offline.pending_seconds) or 0) > 0
         or (tonumber(offline.unknown_seconds) or 0) > 0
         or (tonumber(offline.rejected_seconds) or 0) > 0
+        or (tonumber(annotations.rejected) or 0) > 0
         or sum(annotations, PENDING_ANNOTATION_STATES) > 0
         or sum(annotations, UNKNOWN_ANNOTATION_STATES) > 0
 end
@@ -127,6 +128,7 @@ local function unavailable(state, signed_in)
         review_time_count = 0,
         unknown_seconds = 0,
         unknown_annotations = 0,
+        rejected_annotations = 0,
         last_confirmed_at = nil,
     }
 end
@@ -185,6 +187,7 @@ local function build(plugin, entry, offline_snapshot)
         unknown_seconds = tonumber(offline.unknown_seconds) or 0,
         rejected_seconds = tonumber(offline.rejected_seconds) or 0,
         unknown_annotations = sum(annotations, UNKNOWN_ANNOTATION_STATES),
+        rejected_annotations = tonumber(annotations.rejected) or 0,
         review_time_count = tonumber(offline.review_time_count)
             or #(offline.review_records or {}),
         last_confirmed_at = tonumber(offline.last_confirmed_at),
@@ -196,7 +199,7 @@ local function build(plugin, entry, offline_snapshot)
         snapshot.state = "pending"
     elseif snapshot.unknown_seconds > 0 or snapshot.unknown_annotations > 0 then
         snapshot.state = "unknown"
-    elseif snapshot.rejected_seconds > 0 then
+    elseif snapshot.rejected_seconds > 0 or snapshot.rejected_annotations > 0 then
         snapshot.state = "review"
     elseif snapshot.last_confirmed_at then
         snapshot.state = "synced"

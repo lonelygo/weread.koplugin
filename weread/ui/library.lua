@@ -1725,15 +1725,37 @@ function M:openCachedChapter(book, chapter, cache_path)
         and self.ui.document.file or nil
     if current_file == reader_path and self.ui.reloadDocument then
         self:closeWeReadUI()
+        local reload_finished = false
+        local jump_failed = false
         self.ui:reloadDocument(function()
             activate()
         end, true, function(reader)
-            self:_gotoIncrementalChapter(book, chapter_uid, reader)
+            local jumped = self:_gotoIncrementalChapter(book, chapter_uid, reader)
+            if not jumped then
+                jump_failed = true
+                logger.warn("incremental chapter jump failed after reload:",
+                    "book=", tostring(book.book_id or book.bookId or ""),
+                    "chapter_uid=", tostring(chapter_uid))
+                if reload_finished then
+                    local target_sync = reader and reader.weread
+                        and reader.weread.progress_sync or self.progress_sync
+                    if target_sync and type(target_sync.fail_pending_jump) == "function" then
+                        target_sync:fail_pending_jump(
+                            book.book_id or book.bookId,
+                            "target_chapter_jump_failed",
+                            chapter_uid)
+                    end
+                end
+            end
         end)
+        reload_finished = true
         if activation_error then
             self:showInfo(T(_("Open cached chapter failed:\n%1"),
                 display_error(activation_error)))
-            return false
+            return false, activation_error
+        end
+        if jump_failed then
+            return false, "target_chapter_jump_failed"
         end
         return true
     end
@@ -1877,15 +1899,28 @@ function M:openProgressTargetChapter(book, chapter)
         keep_dialog_open = true,
         ok_callback = self:safeCallback(_("Download target chapter"), function()
             UIManager:close(confirm)
-            self.downloader:start(book, { chapter }, "chapter", {
+            local settled = false
+            local function cancel_once(reason)
+                if settled then return end
+                settled = true
+                if self.progress_sync then
+                    self.progress_sync:cancel_pending_jump(reason)
+                end
+            end
+            local started = self.downloader:start(book, { chapter }, "chapter", {
                 single_chapter = true,
                 open_on_complete = true,
                 on_complete = function(ok, reason)
-                    if not ok and self.progress_sync then
-                        self.progress_sync:cancel_pending_jump(reason)
+                    if ok then
+                        settled = true
+                    else
+                        cancel_once(reason)
                     end
                 end,
             })
+            if not started then
+                cancel_once("target_chapter_download_unavailable")
+            end
         end),
         cancel_text = _("Cancel"),
         cancel_callback = function()

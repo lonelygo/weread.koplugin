@@ -110,7 +110,22 @@ function Sync:pause()
     self.read_retry_due = nil
 end
 
+function Sync:isActive()
+    return active == self and not self.paused
+end
+
 function Sync:deactivate()
+    -- Capture and stop the plugin's reading-time clock while this coordinator
+    -- still knows its online state so an old FileManager/ReaderUI instance
+    -- never keeps ticking or stays pinned in UIManager after handoff.
+    local rr = self.plugin and self.plugin.read_report
+    if rr and type(rr.on_coordinator_deactivated) == "function" then
+        pcall(rr.on_coordinator_deactivated, rr)
+    end
+    local updater = self.plugin and self.plugin.updater
+    if updater and type(updater.cancel_auto_check) == "function" then
+        pcall(updater.cancel_auto_check, updater)
+    end
     self:pause()
     if active ~= self then return false end
     active = nil
@@ -128,6 +143,17 @@ function Sync:activate()
     self.paused = false
     self:reschedule_heartbeat()
     self:request("startup", { delay = 1 })
+    local rr = self.plugin and self.plugin.read_report
+    local settings = self.plugin and self.plugin.settings
+    local config = settings and type(settings.get) == "function"
+        and settings:get("read_report") or nil
+    if rr and type(rr.maybe_start) == "function"
+        and type(config) == "table" and config.enabled
+        and config.mode == "manual"
+        and tostring(config.book_id or "") ~= ""
+        and config.report_on_open == false then
+        pcall(rr.maybe_start, rr, "coordinator_activated")
+    end
     return true
 end
 
@@ -173,7 +199,12 @@ function Sync:startManual(book_id)
     end
     if self.paused then return false end
     if self:_manualAttempt() then return true end
-    manual = { account = account, data_dir = db.data_dir, reopen_conflicts = true }
+    manual = {
+        account = account,
+        data_dir = db.data_dir,
+        reopen_conflicts = true,
+        deferred_books = {},
+    }
     if db.readTimeReceipts then
         manual.start_seconds = db:readTimeReceipts().seconds
     end
@@ -201,7 +232,7 @@ function Sync:_finishManual(reason)
     end
     reason = reason or attempt.failure
     local held = (snapshot.unknown_seconds or 0) > 0 or (snapshot.unknown_annotations or 0) > 0
-        or (snapshot.rejected_seconds or 0) > 0
+        or (snapshot.rejected_seconds or 0) > 0 or (snapshot.rejected_annotations or 0) > 0
     if not snapshot.available then reason = "unavailable"
     elseif not reason then
         if snapshot.state == "conflict" then reason = "conflict"
@@ -211,7 +242,7 @@ function Sync:_finishManual(reason)
             and (snapshot.pending_seconds or 0) == 0 and (snapshot.pending_progress or 0) == 0 then
             reason = repair_status or "locate_annotations"
         elseif snapshot.state == "pending" then reason = attempt.row_reason or (attempt.accepted and "partial" or "pending")
-        elseif (snapshot.rejected_seconds or 0) > 0 then reason = "review"
+        elseif (snapshot.rejected_seconds or 0) > 0 or (snapshot.rejected_annotations or 0) > 0 then reason = "review"
         elseif held then reason = "unknown"
         elseif attempt.accepted then reason = "uploaded"
         elseif attempt.matched then reason = "matched"
@@ -332,7 +363,13 @@ function Sync:request(reason, context)
     end
     if reason == "remote_choice_finished" and self:_manualAttempt() then manual.matched = true end
     if reason == "conflict_deferred" and self:_manualAttempt() then
-        manual.reopen_conflicts = false
+        local deferred_book = tostring(context.book_id or "")
+        if deferred_book ~= "" then
+            manual.deferred_books = manual.deferred_books or {}
+            manual.deferred_books[deferred_book] = true
+        else
+            manual.reopen_conflicts = false
+        end
     end
     if reason == "manual_sync" then
         self.plugin.progress_sync:capture_for_reconnect()
@@ -427,20 +464,25 @@ function Sync:_run()
     local explicit = self.explicit or {}
     local carry_conflicts = attempt and attempt.reopen_conflicts == true
         and not explicit.book_id
-    if carry_conflicts then
+    local skip_books = attempt and attempt.deferred_books or nil
+    if carry_conflicts or (skip_books and next(skip_books) ~= nil) then
         explicit = {
             manual = explicit.manual,
             pull_current = explicit.pull_current,
-            resume_conflicts = true,
+            resume_conflicts = explicit.resume_conflicts or carry_conflicts,
             book_id = explicit.book_id,
             account = explicit.account,
+            skip_books = skip_books,
         }
     end
     explicit.retry_now = self.recheck
     local _, summary = progress:has_pending(explicit)
     local queued_book = plugin.library_db:pendingOfflineBook(with_time, with_annotations)
     local position_book
-    if summary.actionable > 0 or explicit.manual or explicit.resume_conflicts then
+    local skipped_summary = skip_books and summary.book_id
+        and skip_books[tostring(summary.book_id)] == true
+    if summary.actionable > 0
+        or ((explicit.manual or explicit.resume_conflicts) and not skipped_summary) then
         position_book = summary.book_id
     end
     local read_retry_after = self:_readWriteRetryAfter(account)
@@ -770,7 +812,9 @@ function Sync:gate(kind, context)
         local ambiguous = (time_row or not is_read) and outcome.write_attempted == true
             and (error_kind == "transport" or error_kind == "unknown"
                 or error_kind == "job" or error_kind == "task")
-        local held_row = ambiguous or (time_row and (error_kind == "rejected" or error_kind == "context"))
+        local held_row = ambiguous
+            or (time_row and (error_kind == "rejected" or error_kind == "context"))
+            or (not is_read and outcome.rejected_held == true)
         local attempt = active:_manualAttempt()
         if attempt then
             if outcome.accepted == true then

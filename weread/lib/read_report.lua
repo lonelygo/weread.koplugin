@@ -262,6 +262,7 @@ function ReadReport:new(options)
         position_provider = options.position_provider,
         capture_position_provider = options.capture_position_provider,
         is_online = options.is_online or function() return true end,
+        is_active = options.is_active or function() return true end,
         gate = options.gate,
         request_sync = options.request_sync or function() end,
         on_live_position_ack = options.on_live_position_ack,
@@ -481,7 +482,24 @@ function ReadReport:_log_skip(reason)
     end
 end
 
+function ReadReport:_tracks_active_clock(source)
+    if self.is_active() == false then return false end
+    source = source or self.current_book_source
+    if source == "offline_queue" then return false end
+    if self.get_document() ~= nil then return true end
+    local config = self:_config()
+    return source == "manual"
+        and config.mode == "manual"
+        and tostring(config.book_id or "") ~= ""
+        and config.report_on_open == false
+end
+
 function ReadReport:maybe_start(reason)
+    if self.is_active() == false then
+        self:stop("inactive")
+        self:_log_skip("inactive")
+        return false, nil, "inactive"
+    end
     local config = self:_config()
     if not config.enabled then
         self:_log_skip("disabled")
@@ -507,20 +525,12 @@ function ReadReport:maybe_start(reason)
     return self:start(reason), title, source
 end
 
-function ReadReport:_tracks_active_clock(source)
-    source = source or self.current_book_source
-    if source == "offline_queue" then return false end
-    if self.get_document() ~= nil then return true end
-    local config = self:_config()
-    return source == "manual"
-        and config.mode == "manual"
-        and tostring(config.book_id or "") ~= ""
-        and config.report_on_open == false
-end
-
 function ReadReport:start(reason)
     if self.task then
         return true
+    end
+    if self.is_active() == false then
+        return false
     end
     local book_id, title, source = self:resolve_target()
     if not self:_config().enabled or self.suspended or not book_id then
@@ -677,6 +687,16 @@ function ReadReport:on_resume()
     self.clock_account_key = self:_account_key()
     self.clock_account_bound = true
     return self:maybe_start("resume")
+end
+
+function ReadReport:on_coordinator_deactivated()
+    if self:_tracks_active_clock() then
+        self:_capture_active_time(nil, {
+            flush_online = true,
+            handoff_due = true,
+        })
+    end
+    self:stop("coordinator_deactivated")
 end
 
 function ReadReport:on_close_document(options)
@@ -945,6 +965,10 @@ end
 function ReadReport:_precheck(replay_only)
     replay_only = replay_only == true or self.manual_replay_tick == true
     self.manual_replay_tick = nil
+    if self.is_active() == false then
+        self:stop("inactive")
+        return false
+    end
     local config = self:_config()
     if not config.enabled then
         self:stop("disabled")
@@ -1033,13 +1057,19 @@ function ReadReport:_precheck(replay_only)
                 or lease_or_reason == "authentication_required"
                 or lease_or_reason == "rate_limited"
                 or lease_or_reason == "progress_conflict"
-            if fresh_online and handoff
-                and type(self.library_db.releaseLiveReadTime) == "function"
-                and self.library_db:releaseLiveReadTime(fresh_id) then
-                self:_request_sync("read_time_captured", {
-                    source = "read_report", book_id = tostring(book_id),
-                    elapsed_seconds = elapsed,
-                })
+            if fresh_online and handoff then
+                local released = false
+                if type(self.library_db.releaseLiveReadTimeForBook) == "function" then
+                    released = self.library_db:releaseLiveReadTimeForBook(book_id)
+                elseif type(self.library_db.releaseLiveReadTime) == "function" then
+                    released = self.library_db:releaseLiveReadTime(fresh_id)
+                end
+                if released then
+                    self:_request_sync("read_time_captured", {
+                        source = "read_report", book_id = tostring(book_id),
+                        elapsed_seconds = elapsed,
+                    })
+                end
             end
             self.state = lease_or_reason == "offline" and "offline" or "waiting"
             self:_log_skip(lease_or_reason)

@@ -356,14 +356,28 @@ function UpdaterUI:install(release)
     end, dialog)
 end
 
+function UpdaterUI:cancel_auto_check()
+    if not self._auto_check_task then return end
+    if type(UIManager.unschedule) == "function" then
+        UIManager:unschedule(self._auto_check_task)
+    end
+    self._auto_check_task = nil
+end
+
 function UpdaterUI:schedule_auto_check()
     local state = self.settings:get("update")
     if state.auto_check ~= true then return end
     local last = tonumber(state.last_check) or 0
     if os.time() - last < self.updater.AUTO_CHECK_INTERVAL then return end
-    UIManager:scheduleIn(5, function()
+    self:cancel_auto_check()
+    local task
+    task = function()
+        if self._auto_check_task ~= task then return end
+        self._auto_check_task = nil
         if self.is_connected() then self:check(false) end
-    end)
+    end
+    self._auto_check_task = task
+    UIManager:scheduleIn(5, task)
 end
 
 return UpdaterUI

@@ -497,6 +497,14 @@ function M:_shutdownWeRead(reason)
     return false
 end
 
+function M:onCloseWidget()
+    -- FileManager teardown does not emit CloseDocument. Release its active
+    -- coordinator and background timers so the closed plugin can be collected.
+    if not (self.ui and self.ui.document) and self.offline_sync then
+        self.offline_sync:deactivate()
+    end
+end
+
 function M:onExit()
     return self:_shutdownWeRead("exit")
 end

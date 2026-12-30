@@ -26,7 +26,7 @@ local _ = PluginUtil.tr
 local WeReadPlugin = WidgetContainer:extend{
     name = "weread",
     is_doc_only = false,
-    version = "1.8.16",
+    version = "1.8.17",
 }
 
 -- Stable entry point used by third-party launchers such as SimpleUI and ZenUI.
@@ -137,6 +137,9 @@ function WeReadPlugin:init()
             self.progress_sync:on_live_position_ack(book_id, sent_position, account_key)
         end,
         is_online = sync_connected,
+        is_active = function()
+            return self.offline_sync:isActive()
+        end,
     }
     self.progress_sync = ProgressSync:new{
         request_sync = request_sync,
@@ -221,7 +224,8 @@ function WeReadPlugin:init()
     self.integrations.register(self)
     self.offline_sync:activate()
     local read_report = self.settings:get("read_report")
-    if read_report.enabled
+    if self.offline_sync:isActive()
+        and read_report.enabled
         and read_report.mode == "manual"
         and read_report.book_id ~= ""
         and read_report.report_on_open == false then

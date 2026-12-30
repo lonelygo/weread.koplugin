@@ -7,6 +7,18 @@ local helper = require("spec.helpers.annotation_test_store")
 package.preload["lua-ljsqlite3/init"] = function()
     return { open = helper.connect }
 end
+package.preload["ui/uimanager"] = function()
+    return { scheduleIn = function() end, unschedule = function() end }
+end
+package.preload["weread.lib.plugin_util"] = function()
+    return {
+        tr = function(v) return v end,
+        T = function(v) return v end,
+        display_error = tostring,
+        file_exists = function() return false end,
+        log_error = tostring,
+    }
+end
 package.preload["weread.lib.logger"] = function()
     local noop = function() end
     return {
@@ -496,6 +508,619 @@ do
     os.remove(path)
     os.remove(path .. "-wal")
     os.remove(path .. "-shm")
+end
+
+-- 5. P0-1: Manual background ReadReport across 10 FileManager -> ReaderUI ->
+-- CloseDocument cycles never double-counts reading time, leaks timers, or pins
+-- old FileManager/ReaderUI plugin instances in memory.
+do
+    local ReaderLifecycle = require("weread.lib.reader_lifecycle")
+    local unique = os.tmpname()
+    os.remove(unique)
+    local now = 1700010000
+    local active_now = 1000
+    local values = {
+        account = { user_vid = unique .. "-manual-bg" },
+        cookies = { wr_skey = "skey-1", wr_vid = "vid-1" },
+        api_key = "",
+        wr_ticket = "",
+        wr_wrpa = "",
+        sync = { heartbeat_minutes = 10, upload_annotations = true },
+        read_report = {
+            enabled = true,
+            mode = "manual",
+            book_id = "manual-book",
+            book_title = "Manual Book",
+            interval_seconds = 30,
+            report_on_open = false,
+        },
+        books = {
+            ["manual-book"] = { book_id = "manual-book", title = "Manual Book" },
+        },
+    }
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            local value = values[key]
+            return value == nil and default or value
+        end,
+        set = function(_self, key, value) values[key] = value end,
+        flush = function() end,
+        is_cookie_configured = function() return true end,
+        is_api_configured = function() return false end,
+    }
+    local db = LibraryDB:new(settings)
+    local db_path = db:databasePath()
+    local tasks = {}
+    local scheduler = {
+        scheduleIn = function(_self, delay, fn)
+            tasks[#tasks + 1] = { due = active_now + (tonumber(delay) or 0), fn = fn }
+        end,
+        unschedule = function(_self, fn)
+            for i = #tasks, 1, -1 do
+                if tasks[i].fn == fn then table.remove(tasks, i) end
+            end
+        end,
+    }
+    local function run_due()
+        local ran = 0
+        while true do
+            local best_i, best_due
+            for i, item in ipairs(tasks) do
+                if item.due <= active_now and (not best_due or item.due < best_due) then
+                    best_i, best_due = i, item.due
+                end
+            end
+            if not best_i then break end
+            ran = ran + 1
+            assert(ran <= 100, "manual background scheduler did not quiesce")
+            local item = table.remove(tasks, best_i)
+            item.fn()
+        end
+    end
+    local function make_surface(has_document)
+        local doc = has_document and { file = "/cache/manual.epub" } or nil
+        local plugin = {
+            ui = { document = doc },
+            settings = settings,
+            library_db = db,
+            client = { settings = settings, probe_sync = function() return false, "offline" end },
+            isNetworkConnected = function() return false end,
+            isWifiEnabledForSync = function() return false end,
+            showManualSyncResult = function() end,
+            progress_sync = {
+                has_offline_movement = function() return false end,
+                has_pending = function() return false, { actionable = 0, pending = 0, conflicts = 0 } end,
+                has_pending_for_book = function() return false end,
+                capture_for_reconnect = function() end,
+                awaiting_choice = function() return false end,
+            },
+            _offlineAnnotationCoordinator = function() return nil end,
+        }
+        plugin.offline_sync = OfflineSync:new(
+            plugin, scheduler, { available = function() return false end },
+            function() return active_now end)
+        plugin.read_report = ReadReport:new{
+            gate = function(kind, context) return plugin.offline_sync:gate(kind, context) end,
+            request_sync = function(reason, context) return plugin.offline_sync:request(reason, context) end,
+            settings = settings,
+            client = plugin.client,
+            library_db = db,
+            scheduler = scheduler,
+            get_document = function() return doc end,
+            detect_book = function() return has_document and "manual-book" or nil end,
+            is_online = function() return plugin.offline_sync:isConnected() end,
+            is_active = function() return plugin.offline_sync:isActive() end,
+            subprocess = false,
+            now = function() return now end,
+            active_now = function() return active_now end,
+        }
+        return plugin
+    end
+
+    local weak_fm = setmetatable({}, { __mode = "v" })
+    local weak_reader = setmetatable({}, { __mode = "v" })
+    for cycle = 1, 10 do
+        do
+            local fm = make_surface(false)
+            weak_fm[cycle] = fm
+            fm.offline_sync:activate()
+            if fm.offline_sync:isActive() then
+                fm.read_report:maybe_start("plugin_start")
+            end
+
+            local reader = make_surface(true)
+            weak_reader[cycle] = reader
+            reader.offline_sync:activate()
+            reader.read_report:on_reader_ready()
+            assert(fm.read_report.task == nil,
+                "old FileManager ReadReport timer stayed active after ReaderUI takeover")
+
+            for _ = 1, 3 do
+                now = now + 30
+                active_now = active_now + 30
+                run_due()
+            end
+
+            reader.read_report:on_close_document({ handoff = true })
+            reader.offline_sync:deactivate()
+        end
+        collectgarbage("collect")
+        collectgarbage("collect")
+    end
+
+    local status = db:offlineStatus()
+    assert(status.pending_seconds == 900,
+        "10x90s manual background cycles queued wrong total seconds: "
+            .. tostring(status.pending_seconds))
+    assert(#tasks == 0,
+        "leaked scheduled tasks remained after closing all surfaces: " .. tostring(#tasks))
+    for cycle = 1, 10 do
+        assert(weak_fm[cycle] == nil,
+            "FileManager plugin instance leaked on cycle " .. tostring(cycle))
+        assert(weak_reader[cycle] == nil,
+            "ReaderUI plugin instance leaked on cycle " .. tostring(cycle))
+    end
+
+    -- FileManager close widget releases active coordinator and background timer.
+    local fm_close = make_surface(false)
+    fm_close.offline_sync:activate()
+    assert(fm_close.read_report.task ~= nil)
+    ReaderLifecycle.onCloseWidget(fm_close)
+    assert(not fm_close.offline_sync:isActive() and fm_close.read_report.task == nil
+        and #tasks == 0,
+        "FileManager onCloseWidget did not stop coordinator and background timer")
+
+    SyncStatus.invalidateAccount(settings)
+    os.remove(db_path)
+    os.remove(db_path .. "-wal")
+    os.remove(db_path .. "-shm")
+end
+
+-- 6. P0-2 & P0-3: Annotation unknown creation stays quarantined across
+-- snapshots, and edits/kind-reversions during replace_delete_pending are
+-- synced accurately to WeRead using the real created remote_kind.
+do
+    local unique = os.tmpname()
+    os.remove(unique)
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-ann-p0" } end
+            if key == "sync" then return { upload_annotations = true } end
+            return default
+        end,
+    }
+    local db = LibraryDB:new(settings)
+    local path = db:databasePath()
+    local active_task
+    local worker = {
+        busy = function() return active_task ~= nil end,
+        start = function(_self, opts) active_task = opts; return true, {} end,
+    }
+    local cloud_bookmarks = {}
+    local cloud_reviews = {}
+    local bm_seq, rev_seq = 0, 0
+    local create_review_calls = 0
+    local remove_bm_fail = false
+    local create_review_unknown = false
+    local wrong_delete_calls = 0
+    local coord = OfflineAnnotations:new{
+        library_db = db,
+        settings = settings,
+        client = {
+            add_bookmark = function(_self, payload)
+                bm_seq = bm_seq + 1
+                local id = "bm-" .. bm_seq
+                cloud_bookmarks[id] = payload.markText
+                return id
+            end,
+            add_private_review = function(_self, payload)
+                create_review_calls = create_review_calls + 1
+                rev_seq = rev_seq + 1
+                local id = "rev-" .. rev_seq
+                cloud_reviews[id] = payload.content
+                if create_review_unknown then
+                    return nil, "unknown"
+                end
+                return id
+            end,
+            remove_bookmark = function(_self, id)
+                if remove_bm_fail then return false, "rejected" end
+                if not cloud_bookmarks[id] then wrong_delete_calls = wrong_delete_calls + 1 end
+                cloud_bookmarks[id] = nil
+                return true
+            end,
+            remove_private_review = function(_self, id)
+                if not cloud_reviews[id] then wrong_delete_calls = wrong_delete_calls + 1 end
+                cloud_reviews[id] = nil
+                return true
+            end,
+        },
+        worker = worker,
+        scheduler = { scheduleIn = function() end, unschedule = function() end },
+        resolver = {
+            resolve = function(_doc, _book, ann)
+                return { bookId = "book", chapterUid = 1, range = ann.id, markText = ann.text }
+            end,
+        },
+        is_online = function() return true end,
+        request_sync = function() end,
+        get_document = function() return { file = "/book.epub" } end,
+        get_book = function() return { book_id = "book" } end,
+        get_store = function() return {} end,
+        get_annotations = function() return {} end,
+        get_session = function() return 1 end,
+    }
+    local function finish_task()
+        local task = assert(active_task)
+        active_task = nil
+        local ok, val = pcall(task.task, { checkCancelled = function() end })
+        task.on_done({ ok = ok, value = val })
+    end
+    local function expire_backoff()
+        local raw = assert(db:open())
+        raw:exec("UPDATE local_annotation_outbox SET last_attempt_at=0")
+        raw:close()
+    end
+
+    -- P0-2: Highlight -> thought creation loses reply (unknown). Identical
+    -- snapshot refreshes must never flip back to delete_pending or duplicate.
+    local anns = { { id = "p02", page = "p1", text = "lost create", drawer = "lighten" } }
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    assert(coord:drain())
+    finish_task()
+    assert(db:localAnnotationStatus().synced == 1)
+
+    create_review_unknown = true
+    anns[1].note = "thought v1"
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    assert(coord:drain())
+    finish_task()
+    assert(create_review_calls == 1 and db:localAnnotationStatus().unknown == 1,
+        "lost review create did not enter unknown")
+    create_review_unknown = false
+    for _ = 1, 3 do
+        assert(coord:capture("book", "/book.epub", anns, nil))
+        assert(not coord:drain(),
+            "identical snapshot re-queued unknown thought replacement")
+    end
+    assert(create_review_calls == 1 and db:localAnnotationStatus().unknown == 1
+        and db:localAnnotationStatus().delete_pending == nil,
+        "unknown thought replacement was duplicated after snapshot refresh")
+
+    -- P0-3A: Highlight -> thought "first", delete old bm fails -> edit to
+    -- "revised" during replace_delete_pending -> retry delete succeeds -> must
+    -- upload "revised" and remove "first".
+    anns[2] = { id = "p03a", page = "p2", text = "edit during retry", drawer = "lighten" }
+    assert(coord:capture("book", "/book.epub", anns, { anns[2] }))
+    assert(coord:drain())
+    finish_task()
+
+    remove_bm_fail = true
+    anns[2].note = "first"
+    assert(coord:capture("book", "/book.epub", anns, { anns[2] }))
+    assert(coord:drain())
+    finish_task()
+    assert(db:localAnnotationStatus().replace_delete_pending == 1)
+
+    anns[2].note = "revised"
+    assert(coord:capture("book", "/book.epub", anns, { anns[2] }))
+    assert(db:localAnnotationStatus().replace_delete_pending == 1)
+
+    remove_bm_fail = false
+    expire_backoff()
+    assert(coord:drain())
+    finish_task()
+    assert(db:localAnnotationStatus().update_pending == 1,
+        "edit made during replace_delete_pending was silently marked synced")
+    assert(coord:drain())
+    finish_task()
+    assert(db:localAnnotationStatus().update_pending == nil
+        and db:localAnnotationStatus().synced == 1,
+        "revised thought did not finish syncing")
+    local live_reviews = {}
+    for id, content in pairs(cloud_reviews) do
+        if id ~= "rev-1" then live_reviews[id] = content end
+    end
+    local rev_count, rev_content = 0, nil
+    for _, content in pairs(live_reviews) do
+        rev_count = rev_count + 1
+        rev_content = content
+    end
+    assert(rev_count == 1 and rev_content == "revised",
+        "WeRead cloud did not converge to the single revised thought: "
+            .. tostring(rev_count) .. "/" .. tostring(rev_content))
+
+    -- P0-3B: Highlight -> thought "temp", delete old bm fails -> revert back to
+    -- highlight during replace_delete_pending -> retry delete succeeds -> must
+    -- record remote_kind='thought' and remove_private_review on the temp thought.
+    anns[3] = { id = "p03b", page = "p3", text = "revert kind", drawer = "lighten" }
+    assert(coord:capture("book", "/book.epub", anns, { anns[3] }))
+    assert(coord:drain())
+    finish_task()
+
+    remove_bm_fail = true
+    anns[3].note = "temp thought"
+    assert(coord:capture("book", "/book.epub", anns, { anns[3] }))
+    assert(coord:drain())
+    finish_task()
+    assert(db:localAnnotationStatus().replace_delete_pending == 1)
+
+    anns[3].note = nil
+    assert(coord:capture("book", "/book.epub", anns, { anns[3] }))
+    remove_bm_fail = false
+    expire_backoff()
+    assert(coord:drain())
+    finish_task()
+    assert(db:localAnnotationStatus().update_pending == 1,
+        "reverting thought to highlight during replace_delete_pending was lost")
+    assert(coord:drain())
+    finish_task()
+    assert(wrong_delete_calls == 0,
+        "reverted replacement called remove endpoint for wrong remote_kind")
+    assert(db:localAnnotationStatus().synced == 2,
+        "reverted highlight did not finish syncing")
+
+    os.remove(path)
+    os.remove(path .. "-wal")
+    os.remove(path .. "-shm")
+end
+
+-- 7. P0-4: Upgrading a v1.8.15 (schema v6) database containing corrupted
+-- annotation rows repairs them without empty-ID deletes or duplicate creates.
+do
+    local unique = os.tmpname()
+    os.remove(unique)
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-v6-upgrade" } end
+            if key == "sync" then return { upload_annotations = true } end
+            return default
+        end,
+    }
+    local probe_db = LibraryDB:new(settings)
+    local db_path = probe_db:databasePath()
+    local raw = assert(helper.connect(db_path))
+    raw:exec([[
+        CREATE TABLE local_annotation_outbox (
+            local_id        TEXT PRIMARY KEY,
+            book_id         TEXT NOT NULL,
+            document_path   TEXT NOT NULL,
+            kind            TEXT NOT NULL,
+            payload         TEXT NOT NULL,
+            upload_payload  TEXT NOT NULL DEFAULT '',
+            present         INTEGER NOT NULL DEFAULT 1,
+            sync_state      TEXT NOT NULL,
+            remote_id       TEXT NOT NULL DEFAULT '',
+            remote_kind     TEXT NOT NULL DEFAULT '',
+            replacement_id  TEXT NOT NULL DEFAULT '',
+            created_at      INTEGER NOT NULL,
+            updated_at      INTEGER NOT NULL,
+            last_attempt_at INTEGER NOT NULL DEFAULT 0,
+            last_error      TEXT NOT NULL DEFAULT '',
+            claim_token     TEXT NOT NULL DEFAULT '',
+            claimed_at      INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO local_annotation_outbox
+            (local_id, book_id, document_path, kind, payload, upload_payload,
+             present, sync_state, remote_id, remote_kind, replacement_id,
+             created_at, updated_at)
+        VALUES
+            ('legacy-empty-del', 'book', '/b.epub', 'highlight', '{"text":"a"}', '{"range":"1"}',
+             0, 'delete_pending', '', 'highlight', '', 1, 1),
+            ('legacy-replace', 'book', '/b.epub', 'thought', '{"text":"b","note":"n"}', '{"range":"2"}',
+             1, 'delete_pending', 'bm-old', 'highlight', 'rev-old', 1, 2),
+            ('legacy-replace-orphan', 'book', '/b.epub', 'thought', '{"text":"c","note":"n"}', '{"range":"3"}',
+             1, 'delete_pending', '', 'highlight', 'rev-orphan', 1, 3),
+            ('legacy-del-unknown', 'book', '/b.epub', 'highlight', '{"text":"d"}', '{"range":"4"}',
+             0, 'delete_unknown', '', 'highlight', '', 1, 4);
+        PRAGMA user_version = 6;
+    ]])
+    raw:close()
+
+    local db = LibraryDB:new(settings)
+    local counts = db:localAnnotationStatus()
+    assert(counts.delete_unknown == 2,
+        "legacy empty-id delete_pending was not quarantined to delete_unknown")
+    assert(counts.replace_delete_pending == 1,
+        "legacy downgraded replacement was not repaired to replace_delete_pending")
+    assert(counts.replace_delete_unknown == 1,
+        "legacy replacement without remote_id was not repaired to replace_delete_unknown")
+    assert(counts.delete_pending == nil,
+        "corrupted delete_pending rows remained after v7 migration")
+
+    local empty_deletes, created_reviews, deleted_ids = 0, 0, {}
+    local active_task
+    local coord = OfflineAnnotations:new{
+        library_db = db,
+        settings = settings,
+        client = {
+            add_private_review = function() created_reviews = created_reviews + 1; return "dup" end,
+            remove_bookmark = function(_self, id)
+                if id == "" then empty_deletes = empty_deletes + 1 end
+                deleted_ids[#deleted_ids + 1] = id
+                return true
+            end,
+        },
+        worker = {
+            busy = function() return active_task ~= nil end,
+            start = function(_self, opts) active_task = opts; return true, {} end,
+        },
+        scheduler = { scheduleIn = function() end, unschedule = function() end },
+        resolver = { resolve = function() return nil, "unused" end },
+        is_online = function() return true end,
+        request_sync = function() end,
+        get_document = function() return nil end,
+        get_book = function() return nil end,
+        get_store = function() return {} end,
+        get_annotations = function() return {} end,
+        get_session = function() return 1 end,
+    }
+    assert(coord:drain() and active_task)
+    local task = active_task; active_task = nil
+    local ok, val = pcall(task.task, { checkCancelled = function() end })
+    task.on_done({ ok = ok, value = val })
+    assert(not coord:drain(), "quarantined legacy rows kept replaying")
+    assert(empty_deletes == 0 and created_reviews == 0
+        and #deleted_ids == 1 and deleted_ids[1] == "bm-old",
+        "v7 migration did not perform clean single replace_delete on bm-old")
+    assert(db:localAnnotationStatus().synced == 1
+        and db:localAnnotationStatus().delete_unknown == 2
+        and db:localAnnotationStatus().replace_delete_unknown == 1)
+
+    os.remove(db_path)
+    os.remove(db_path .. "-wal")
+    os.remove(db_path .. "-shm")
+end
+
+-- 8. P1-1: Live position ACK clears pending conflict while choice dialog is
+-- open. Clicking any stale button wakes OfflineSync and ends manual sync
+-- immediately so a follow-up manual tap works without waiting for heartbeat.
+for _, button in ipairs({ "use_remote", "keep_local", "later" }) do
+    local env = make_env("stale-choice-" .. button)
+    local p = env.plugin
+    local account_id = env.values.account.user_vid
+    local pending_pos = {
+        book_id = "book_a", chapter_uid = 10, chapter_offset = 500, percent = 50, captured_at = 1,
+    }
+    env.set_book("book_a", 50)
+    env.remotes.book_a = {
+        bookId = "book_a", progress = 70, chapterUid = 10,
+        chapterIdx = 1, chapterOffset = 700, updateTime = 20,
+    }
+    env.values.books.book_a.pending_upload_account = account_id
+    env.values.books.book_a.pending_upload_position = pending_pos
+    env.values.books.book_a.pending_upload_blocked = true
+    env.values.books.book_a.pending_upload_prompted = true
+    SyncStatus.invalidate(env.settings)
+
+    p.offline_sync:activate()
+    env.advance(1)
+    env.drain()
+    assert(p.offline_sync:startManual("book_a"))
+    env.advance(1)
+    env.drain()
+    assert(#env.choices == 1 and p.progress_sync:awaiting_choice("book_a"))
+
+    -- In-flight 30s online ACK arrives and clears pending_upload_position.
+    p.progress_sync:on_live_position_ack("book_a", pending_pos, env.db:accountKey())
+    assert(env.values.books.book_a.pending_upload_position == nil)
+
+    local notices_before = #env.manual_notices
+    assert(env.choices[1][button]() == false,
+        "stale " .. button .. " unexpectedly returned true")
+    assert(not p.progress_sync:awaiting_choice(),
+        "stale " .. button .. " left awaiting_choice set")
+    env.drain()
+    assert(#env.manual_notices > notices_before,
+        "stale " .. button .. " did not wake OfflineSync to finish manual sync")
+
+    -- Immediately starting another manual sync must work (not silently ignored).
+    local started_count = #env.manual_notices
+    assert(p.offline_sync:startManual("book_a"))
+    env.drain()
+    assert(#env.choices == 2 and env.manual_notices[started_count + 1] == "started",
+        "follow-up manual sync stayed wedged after stale " .. button)
+    assert(env.choices[2].use_remote())
+    env.drain()
+    assert(#env.manual_notices >= started_count + 2,
+        "follow-up manual sync did not finish after resolving new choice for " .. button)
+    env.cleanup()
+end
+
+-- 9. P1-2: Multi-book conflicts where Book A is deferred with "Later" still
+-- proceed to Book C in the same manual sync; next manual sync prompts A again.
+do
+    local env = make_env("per-book-later")
+    local p = env.plugin
+    local account_id = env.values.account.user_vid
+    env.set_book("book_b", 28)
+    env.values.books.book_a.pending_upload_account = account_id
+    env.values.books.book_a.pending_upload_position = {
+        book_id = "book_a", chapter_uid = 10, chapter_offset = 100, percent = 10, captured_at = 1,
+    }
+    env.values.books.book_a.pending_upload_blocked = true
+    env.values.books.book_a.pending_upload_prompted = true
+    env.values.books.book_c.pending_upload_account = account_id
+    env.values.books.book_c.pending_upload_position = {
+        book_id = "book_c", chapter_uid = 10, chapter_offset = 150, percent = 15, captured_at = 2,
+    }
+    env.values.books.book_c.pending_upload_blocked = true
+    env.values.books.book_c.pending_upload_prompted = true
+    SyncStatus.invalidate(env.settings)
+
+    p.offline_sync:activate()
+    env.advance(1)
+    env.drain()
+    assert(p.offline_sync:startManual("book_b"))
+    env.advance(1)
+    env.drain()
+    assert(#env.choices == 1 and env.choices[1].book_id == "book_a")
+    assert(env.choices[1].later())
+    env.advance(1)
+    env.drain()
+    assert(#env.choices == 2 and env.choices[2].book_id == "book_c",
+        "choosing Later on book_a blocked book_c in the same manual sync")
+    assert(env.choices[2].use_remote())
+    env.advance(1)
+    env.drain()
+    assert(env.values.books.book_c.pending_upload_position == nil
+        and env.values.books.book_a.pending_upload_position ~= nil)
+    assert(env.manual_notices[#env.manual_notices] == "conflict",
+        "manual sync did not report remaining deferred conflict: "
+            .. tostring(env.manual_notices[#env.manual_notices]))
+
+    -- Next manual sync prompts book_a again.
+    assert(p.offline_sync:startManual("book_b"))
+    env.advance(1)
+    env.drain()
+    assert(#env.choices == 3 and env.choices[3].book_id == "book_a",
+        "next manual sync did not revisit previously deferred book_a")
+    env.cleanup()
+end
+
+-- 10. P1-5: Live reading-time slice captured while progress reconciliation is
+-- comparing (progress_pending) is immediately released to visible pending_seconds
+-- as soon as reconciliation detects a conflict.
+do
+    local env = make_env("live-pending-on-conflict")
+    local p = env.plugin
+    local account_id = env.values.account.user_vid
+    env.set_book("book_a", 10)
+    env.remotes.book_a = {
+        bookId = "book_a", progress = 60, chapterUid = 10,
+        chapterIdx = 1, chapterOffset = 600, updateTime = 20,
+    }
+    env.values.books.book_a.pending_upload_account = account_id
+    env.values.books.book_a.pending_upload_position = {
+        book_id = "book_a", chapter_uid = 10, chapter_offset = 100, percent = 10, captured_at = 1,
+    }
+    env.values.books.book_a.pending_upload_blocked = false
+    SyncStatus.invalidate(env.settings)
+
+    p.offline_sync:activate()
+    env.hold_next_upload()
+    env.advance(1)
+    env.drain()
+
+    -- Reconcile is in flight (not yet blocked). Live 30s tick stays live_pending.
+    assert(p.read_report:start("reader_ready"))
+    env.advance(30)
+    assert(not p.read_report:_precheck())
+    assert(env.db:nextLiveReadTime("book_a") ~= nil
+        and SyncStatus.get(p).pending_seconds == 0,
+        "precondition: slice should begin as live_pending while reconcile runs")
+
+    -- Reconcile finishes and discovers a conflict -> immediately hands off.
+    env.run_held_upload()
+    assert(#env.choices == 1)
+    local snap = SyncStatus.get(p)
+    assert(snap.pending_seconds == 30 and env.db:nextLiveReadTime("book_a") == nil,
+        "discovering progress conflict left live_pending reading time hidden: "
+            .. tostring(snap.pending_seconds))
+    env.cleanup()
 end
 
 helper.cleanup()

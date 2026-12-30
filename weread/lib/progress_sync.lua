@@ -14,6 +14,7 @@ local PULL_MAX_RETRIES = 3
 local RECONCILE_RETRY_SECONDS = 15
 local SAME_THRESHOLD_PERCENT = 2
 local SOURCE_CONFLICT_THRESHOLD_PERCENT = 2
+local MAX_SAVED_REMOTE_RELOAD_ATTEMPTS = 1
 
 local function log(level, ...)
     if type(logger[level]) == "function" then
@@ -1105,6 +1106,7 @@ function ProgressSync:_apply_pending_jump(book_id)
         pending_remote_position = false,
         pending_remote_account = false,
         pending_remote_selected_at = false,
+        pending_remote_attempts = false,
     })
     local generation = self.generation
     local account_id = self:_account_id()
@@ -1130,11 +1132,43 @@ function ProgressSync:_apply_saved_remote(context)
         or tostring(state.pending_remote_account or "") ~= self:_account_id() then
         return false
     end
+    local target, map_reason = PositionMapper.remote_to_local(
+        context.chapters,
+        remote,
+        {
+            is_full_book = context.is_full_book,
+            current_chapter_uid = context.current_chapter
+                and (context.current_chapter.chapterUid
+                    or context.current_chapter.chapterId),
+        }
+    )
+    if not target then
+        self:_persist(context.book_id, {
+            last_sync_error = tostring(map_reason or "jump_failed"),
+        })
+        return false
+    end
+    local attempts = tonumber(state.pending_remote_attempts) or 0
+    if target.requires_chapter_open
+        and attempts >= MAX_SAVED_REMOTE_RELOAD_ATTEMPTS then
+        self:fail_pending_jump(context.book_id, "target_chapter_jump_failed")
+        return true
+    end
+    if target.requires_chapter_open then
+        self:_persist(context.book_id, {
+            pending_remote_attempts = attempts + 1,
+        })
+    end
     local ok, reason = self:_apply_remote(remote, context, { manual = false })
     if not ok then
-        self:_persist(context.book_id, {
-            last_sync_error = tostring(reason or "jump_failed"),
-        })
+        if reason == "target_chapter_jump_failed" then
+            self:fail_pending_jump(context.book_id, reason)
+            return true
+        else
+            self:_persist(context.book_id, {
+                last_sync_error = tostring(reason or "jump_failed"),
+            })
+        end
         return false
     end
     if not self.pending_jump then
@@ -1142,9 +1176,47 @@ function ProgressSync:_apply_saved_remote(context)
             pending_remote_position = false,
             pending_remote_account = false,
             pending_remote_selected_at = false,
+            pending_remote_attempts = false,
             last_sync_error = false,
         })
     end
+    return true
+end
+
+function ProgressSync:fail_pending_jump(book_id, reason, expected_chapter_uid)
+    book_id = tostring(book_id or (self.pending_jump and self.pending_jump.book_id) or "")
+    if book_id == "" then return false end
+    local account_id = self:_account_id()
+    local pending_match = self.pending_jump
+        and tostring(self.pending_jump.book_id) == book_id
+        and (expected_chapter_uid == nil
+            or tostring(self.pending_jump.chapter_uid or "") == tostring(expected_chapter_uid))
+    local state = BookStore.getReading(self.settings, book_id)
+    local saved_remote = type(state) == "table"
+        and tostring(state.pending_remote_account or "") == account_id
+        and type(state.pending_remote_position) == "table"
+        and state.pending_remote_position or nil
+    local saved_match = saved_remote ~= nil
+        and (expected_chapter_uid == nil
+            or tostring(saved_remote.chapter_uid or "") == tostring(expected_chapter_uid))
+    if not pending_match and not saved_match then
+        return false
+    end
+    local err = tostring(reason or "target_chapter_jump_failed")
+    if pending_match then
+        self.pending_jump = nil
+    end
+    self.dirty = false
+    self.state = "error"
+    self:_persist(book_id, {
+        pending_remote_position = false,
+        pending_remote_account = false,
+        pending_remote_selected_at = false,
+        pending_remote_attempts = false,
+        last_sync_error = err,
+    })
+    self:_clear_verified(err)
+    self.notify("jump_failed", { error = err })
     return true
 end
 
@@ -1163,6 +1235,7 @@ function ProgressSync:cancel_pending_jump(reason)
                 pending_remote_position = false,
                 pending_remote_account = false,
                 pending_remote_selected_at = false,
+                pending_remote_attempts = false,
             })
         end
     end
@@ -1347,6 +1420,7 @@ end
 
 function ProgressSync:_pending_candidates(options)
     options = options or {}
+    local skip_books = type(options.skip_books) == "table" and options.skip_books or nil
     local account_id = self:_account_id()
     local candidates = {}
     local summary = { pending = 0, conflicts = 0, actionable = 0 }
@@ -1366,10 +1440,12 @@ function ProgressSync:_pending_candidates(options)
             if book.pending_upload_blocked == true then
                 summary.conflicts = summary.conflicts + 1
             end
+            local skipped = skip_books and skip_books[tostring(book_id)] == true
             local reopen_conflicts = not self.awaiting_choice_book_id
                 and (options.manual or options.resume_conflicts)
             local unshown = not self.awaiting_choice_book_id and book.pending_upload_prompted ~= true
-            if (book.pending_upload_blocked ~= true or reopen_conflicts or unshown)
+            if not skipped
+                and (book.pending_upload_blocked ~= true or reopen_conflicts or unshown)
                 and (options.retry_now or (tonumber(book.pending_upload_retry_after) or 0) <= self.now()) then
                 local candidate = {
                     book_id = tostring(book_id),
@@ -1507,6 +1583,13 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         pending_upload_prompted = can_show or type(self.on_choice) ~= "function",
         last_sync_error = "offline_progress_conflict",
     })
+    -- Any online reading-time slices that arrived while progress reconciliation
+    -- was still comparing against the cloud can no longer ride on the live
+    -- writer. Hand them to the durable offline queue so home status reflects
+    -- them immediately.
+    if self.library_db and type(self.library_db.releaseLiveReadTimeForBook) == "function" then
+        self.library_db:releaseLiveReadTimeForBook(candidate.book_id)
+    end
     self.state = "conflict"
 
     local resolved = false
@@ -1519,10 +1602,11 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         return not resolved
             and self:_pending_matches(candidate.book_id, candidate.identity)
     end
-    local function continue_sync(reason, resume_conflicts)
+    local function continue_sync(reason, resume_conflicts, deferred_book_id)
         resolved = true
         release_choice()
         self:request_sync(reason, {
+            book_id = deferred_book_id,
             resume_conflicts = resume_conflicts == true,
         })
     end
@@ -1535,7 +1619,9 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         relation = relation,
         keep_local = function()
             if not current() then
+                resolved = true
                 release_choice()
+                self:request_sync("choice_stale", { delay = 0 })
                 return false
             end
             self:_persist(candidate.book_id, {
@@ -1574,7 +1660,9 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         end,
         use_remote = function()
             if not current() then
+                resolved = true
                 release_choice()
+                self:request_sync("choice_stale", { delay = 0 })
                 return false
             end
             release_choice()
@@ -1622,10 +1710,12 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
                 remote_patch.pending_remote_position = false
                 remote_patch.pending_remote_account = false
                 remote_patch.pending_remote_selected_at = false
+                remote_patch.pending_remote_attempts = false
             else
                 remote_patch.pending_remote_position = remote
                 remote_patch.pending_remote_account = self:_account_id()
                 remote_patch.pending_remote_selected_at = self.now()
+                remote_patch.pending_remote_attempts = 0
             end
             local cleared = self:_clear_pending_if_matches(
                 candidate.book_id,
@@ -1633,7 +1723,7 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
                 remote_patch
             )
             if not cleared then
-                self:request_sync("remote_choice_stale")
+                self:request_sync("remote_choice_stale", { delay = 0 })
                 return false
             end
             self:_note_sync_ack()
@@ -1642,10 +1732,12 @@ function ProgressSync:_present_pending_conflict(candidate, remote, relation)
         end,
         later = function()
             if not current() then
+                resolved = true
                 release_choice()
+                self:request_sync("choice_stale", { delay = 0 })
                 return false
             end
-            continue_sync("conflict_deferred", false)
+            continue_sync("conflict_deferred", false, candidate.book_id)
             return true
         end,
     }
@@ -1704,14 +1796,18 @@ function ProgressSync:reconcile_pending(done, options)
         manual = options.manual,
         resume_conflicts = options.resume_conflicts,
         retry_now = options.retry_now,
+        skip_books = options.skip_books,
     })
     local selected = candidates[1]
     if not selected then
         local requested_book = tostring(options.book_id or "")
         local current_book = type(self.detect_book) == "function"
             and tostring(self.detect_book() or "") or ""
+        local current_skipped = type(options.skip_books) == "table"
+            and options.skip_books[current_book] == true
         if (options.manual == true or options.pull_current == true)
             and current_book ~= ""
+            and not current_skipped
             and (requested_book == "" or requested_book == current_book) then
             finish({ status = "pulling", book_id = current_book })
             return self:_pull({ manual = options.manual == true })

@@ -475,6 +475,121 @@ assert(gate_releases[#gate_releases].error_kind == "authentication",
     "annotation authentication failure did not report error_kind=authentication")
 client.add_bookmark = prev_add_bm
 
+-- P1-3: Editing a synced highlight to an unlocatable selection clears its
+-- stale upload_payload instead of re-uploading the old range and text.
+local ambiguous_mode = false
+local orig_resolve = coordinator.resolver.resolve
+coordinator.resolver.resolve = function(doc, book, item, store)
+    if ambiguous_mode and item.id == "ambig-edit" then
+        return nil, "ambiguous_selection"
+    end
+    return orig_resolve(doc, book, item, store)
+end
+annotations[8] = { id = "ambig-edit", page = "p50", text = "old unique text", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[8] }))
+local raw_clear = assert(db:open())
+raw_clear:exec("UPDATE local_annotation_outbox SET last_attempt_at=0 WHERE local_id='ko:other-edit'")
+raw_clear:close()
+while coordinator:drain() do finish() end
+local ambig_writes = 0
+local saved_add_bm_for_ambig = client.add_bookmark
+client.add_bookmark = function(...)
+    ambig_writes = ambig_writes + 1
+    return saved_add_bm_for_ambig(...)
+end
+ambiguous_mode = true
+annotations[8].text = "repeated ambiguous text"
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[8] }))
+assert(not coordinator:drain(),
+    "ambiguous edited highlight reused stale upload_payload")
+assert(ambig_writes == 0,
+    "ambiguous edited highlight sent stale text to WeRead")
+client.add_bookmark = saved_add_bm_for_ambig
+local ambig_unlocated = db:listUnlocatedAnnotations()
+local found_ambig = false
+for _, issue in ipairs(ambig_unlocated) do
+    if issue.reason == "ambiguous_selection" then found_ambig = true end
+end
+assert(found_ambig,
+    "ambiguous edited highlight did not appear in listUnlocatedAnnotations")
+ambiguous_mode = false
+coordinator.resolver.resolve = orig_resolve
+
+-- P1-6: Transient auth / service_busy errors never burn permanent rejection
+-- budget, while 3 explicit rejections hold the row as 'rejected' until edited.
+local function clear_backoff_for(id)
+    local raw = assert(db:open())
+    raw:exec("UPDATE local_annotation_outbox SET last_attempt_at=0 WHERE local_id='" .. id .. "'")
+    raw:close()
+end
+local function row_state(id)
+    local raw = assert(db:open())
+    local stmt = raw:prepare("SELECT sync_state, reject_count FROM local_annotation_outbox WHERE local_id=?")
+    local r = stmt:reset():bind(id):step()
+    local s, c = r and tostring(r[1]) or nil, r and tonumber(r[2]) or nil
+    stmt:close()
+    raw:close()
+    return s, c
+end
+annotations[9] = { id = "finite-reject", page = "p51", text = "reject me", drawer = "lighten" }
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[9] }))
+local reject_reason = "service_busy"
+client.add_bookmark = function() return nil, reject_reason end
+for _ = 1, 4 do
+    clear_backoff_for("ko:finite-reject")
+    assert(coordinator:drain())
+    finish()
+end
+local busy_state, busy_count = row_state("ko:finite-reject")
+assert(busy_state == "local_only" and busy_count == 0
+    and db:localAnnotationStatus().rejected == nil,
+    "service_busy wrongly burned permanent annotation rejection budget")
+
+reject_reason = "rejected"
+for attempt = 1, 3 do
+    clear_backoff_for("ko:finite-reject")
+    assert(coordinator:drain(), "explicit rejection stopped too early on attempt " .. attempt)
+    finish()
+end
+local rej_state, rej_count = row_state("ko:finite-reject")
+assert(rej_state == "rejected" and rej_count == 3
+    and db:localAnnotationStatus().rejected == 1,
+    "3 explicit annotation rejections did not transition row to rejected")
+clear_backoff_for("ko:finite-reject")
+assert(not coordinator:drain(),
+    "rejected annotation kept auto-retrying after reaching max rejections")
+-- Identical snapshot keeps rejected; editing resets and re-queues.
+assert(coordinator:capture("book", "/book.epub", annotations, nil))
+assert(row_state("ko:finite-reject") == "rejected",
+    "identical snapshot cleared rejected hold")
+client.add_bookmark = prev_add_bm
+annotations[9].text = "edited after rejection"
+assert(coordinator:capture("book", "/book.epub", annotations, { annotations[9] }))
+local edited_state, edited_count = row_state("ko:finite-reject")
+assert(edited_state == "local_only" and edited_count == 0
+    and db:localAnnotationStatus().rejected == nil,
+    "editing a rejected annotation did not re-queue it")
+while coordinator:drain() do finish() end
+assert(row_state("ko:finite-reject") == "synced",
+    "edited annotation did not sync after re-queuing")
+
+-- A 3x-rejected deletion stays rejected across repeated absent snapshots.
+local prev_remove_bm = client.remove_bookmark
+client.remove_bookmark = function() return false, "rejected" end
+table.remove(annotations, 9)
+assert(coordinator:capture("book", "/book.epub", annotations, {}))
+for _ = 1, 3 do
+    clear_backoff_for("ko:finite-reject")
+    assert(coordinator:drain())
+    finish()
+end
+assert(row_state("ko:finite-reject") == "rejected")
+assert(coordinator:capture("book", "/book.epub", annotations, nil))
+assert(row_state("ko:finite-reject") == "rejected"
+    and db:localAnnotationStatus().delete_pending == nil,
+    "absent snapshot flipped a rejected deletion back to delete_pending")
+client.remove_bookmark = prev_remove_bm
+
 os.remove(path)
 os.remove(path .. "-wal")
 os.remove(path .. "-shm")
