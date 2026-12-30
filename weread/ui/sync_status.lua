@@ -570,6 +570,7 @@ local annotation_review_reasons = {
     worker_no_result = "Background upload ended without a response.",
     legacy_missing_remote_id = "Older sync record is missing its WeRead ID.",
     legacy_replacement_unverified = "Older replacement could not be verified automatically.",
+    legacy_remote_payload_unverified = "Older edited note is missing historical WeRead deletion coordinates.",
     missing_remote_payload = "Stored WeRead coordinates for remote deletion are missing.",
 }
 
@@ -583,6 +584,164 @@ local function annotationReviewSummary(record)
         return T(_("%1 (%2): %3"), label, reason, snippet)
     end
     return T(_("%1: %2"), label, reason)
+end
+
+local function annotationReviewDetail(record, index, total)
+    local status_label = record.sync_state == "rejected"
+        and _("Rejected annotation") or _("Unconfirmed annotation")
+    local reason = _(annotation_review_reasons[record.reason] or record.reason or "unknown")
+    local lines = {
+        T(_("Record %1 of %2"), index, total),
+        T(_("Book: %1"), record.title or record.book_id),
+        T(_("Status: %1"), status_label),
+        T(_("Reason: %1"), reason),
+    }
+    if type(record.text) == "string" and record.text ~= "" then
+        lines[#lines + 1] = T(_("Highlight: %1"), record.text)
+    end
+    if type(record.note) == "string" and record.note ~= "" then
+        lines[#lines + 1] = T(_("Note: %1"), record.note)
+    end
+    return table.concat(lines, "\n")
+end
+
+function M:showAnnotationReview(records, index)
+    local status = SyncStatus.get(self)
+    local account_key = self.library_db and self.library_db:accountKey()
+    if records == nil then
+        if not status.available or not self.library_db
+            or type(self.library_db.listAnnotationReview) ~= "function" then
+            self:showInfo(_("No annotation records need review."))
+            return
+        end
+        records = self.library_db:listAnnotationReview()
+        for _, item in ipairs(records) do
+            SyncStatus.reviewRecord(self, status, item)
+        end
+    end
+    if type(records) ~= "table" or #records == 0 then
+        self:showInfo(_("No annotation records need review."))
+        return
+    end
+    index = math.max(1, math.min(tonumber(index) or 1, #records))
+    local record = records[index]
+    local UIManager = require("ui/uimanager")
+    local dialog
+    local body
+    local render
+    local function accountChanged()
+        if not self.library_db or self.library_db:accountKey() == account_key then
+            return false
+        end
+        UIManager:close(dialog)
+        self:showInfo(_("The record changed before it could be updated. Reopen sync status."))
+        return true
+    end
+    local function move(delta)
+        if accountChanged() then return end
+        index = math.max(1, math.min(index + delta, #records))
+        record = records[index]
+        render()
+    end
+    local function confirmAction(action)
+        if accountChanged() then return end
+        local snippet = (type(record.note) == "string" and record.note ~= "") and record.note
+            or (type(record.text) == "string" and record.text ~= "") and record.text
+            or tostring(record.local_id or "")
+        local header = T(_("Book: %1"), record.title or record.book_id)
+            .. "\n" .. snippet .. "\n\n"
+        local warning, ok_text
+        if action == "confirm" then
+            warning = header .. _("Mark this annotation as confirmed in WeRead without uploading or deleting again?")
+            ok_text = _("Confirmed in WeRead")
+        elseif action == "retry" then
+            warning = header .. _("Retry syncing this annotation with WeRead now? Continue only after checking WeRead to avoid duplicates.")
+            ok_text = _("Retry sync")
+        else
+            warning = header .. _("Remove this annotation from the review list without modifying WeRead? Your local copy stays on this device.")
+            ok_text = _("Ignore")
+        end
+        local confirm
+        confirm = require("ui/widget/confirmbox"):new{
+            text = warning,
+            ok_text = ok_text,
+            keep_dialog_open = true,
+            ok_callback = self:safeCallback(ok_text, function()
+                UIManager:close(confirm)
+                if accountChanged() then return end
+                local ok, err
+                if action == "confirm" then
+                    ok, err = self.library_db:confirmAnnotationReview(record)
+                elseif action == "retry" then
+                    ok, err = self.library_db:retryAnnotationReview(record)
+                else
+                    ok, err = self.library_db:dismissAnnotationReview(record)
+                end
+                if not ok then
+                    if err == "missing_remote_payload" then
+                        self:showInfo(_("Stored WeRead coordinates for remote deletion are missing. Check this annotation in WeRead, then mark it confirmed or ignore it."))
+                    else
+                        self:showInfo(_("The record changed before it could be updated. Reopen sync status."))
+                    end
+                    return
+                end
+                SyncStatus.invalidateOffline(self.settings)
+                if action == "retry" then
+                    UIManager:close(dialog)
+                    self:syncOfflineNow()
+                    return
+                end
+                table.remove(records, index)
+                if #records == 0 then
+                    UIManager:close(dialog)
+                    self:showInfo(_("No annotation records need review."))
+                else
+                    index = math.min(index, #records)
+                    record = records[index]
+                    render()
+                end
+            end),
+        }
+        UIManager:show(confirm)
+    end
+    dialog = require("ui/widget/buttondialog"):new{
+        title = _("Annotation review"),
+        use_info_style = false,
+        width_factor = 0.86,
+        buttons = {
+            {
+                { id = "previous", text = _("Previous"), enabled = index > 1,
+                    callback = function() move(-1) end },
+                { id = "next", text = _("Next"), enabled = index < #records,
+                    callback = function() move(1) end },
+            },
+            {
+                { id = "confirm", text = _("Confirmed in WeRead"),
+                    callback = function() confirmAction("confirm") end },
+                { id = "retry", text = _("Retry sync"),
+                    callback = function() confirmAction("retry") end },
+            },
+            {
+                { id = "close", text = _("Close"),
+                    callback = function() UIManager:close(dialog) end },
+                { id = "dismiss", text = _("Ignore"),
+                    callback = function() confirmAction("dismiss") end },
+            },
+        },
+    }
+    body = addReviewText(dialog, annotationReviewDetail(record, index, #records))
+    render = function()
+        record = records[index]
+        body.text = annotationReviewDetail(record, index, #records)
+        body.text_widget:setText(body.text)
+        body:resetScroll()
+        body:updateScrollBar()
+        dialog:getButtonById("previous"):enableDisable(index > 1)
+        dialog:getButtonById("next"):enableDisable(index < #records)
+        UIManager:setDirty(dialog, "ui")
+    end
+    render()
+    UIManager:show(dialog)
 end
 
 local function hasRecords(status)
@@ -643,6 +802,13 @@ function M:showPendingSyncReview()
         actions[#actions + 1] = { id = "review_time", text = _("Review reading time"), callback = function()
             UIManager:close(dialog)
             self:showReadTimeReview()
+        end }
+    end
+    local held_annotations = (status.unknown_annotations or 0) + (status.rejected_annotations or 0)
+    if held_annotations > 0 then
+        actions[#actions + 1] = { id = "review_annotations", text = _("Review annotations"), callback = function()
+            UIManager:close(dialog)
+            self:showAnnotationReview()
         end }
     end
     dialog = require("ui/widget/buttondialog"):new{

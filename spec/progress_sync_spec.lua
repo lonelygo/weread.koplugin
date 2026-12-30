@@ -1024,6 +1024,54 @@ test("failed cross-chapter jump preserves local dirty page turns made during ope
         "page turn made before jump failure was lost on offline close")
 end)
 
+test("cancelling or failing async cross-chapter download restores dirty page turn", function()
+    for _, reason in ipairs({
+        "target_chapter_download_cancelled",
+        "target_chapter_download_unavailable",
+        "download_failed",
+    }) do
+        local f = fixture({
+            bookId = "book",
+            progress = 75,
+            chapterUid = 22,
+            chapterIdx = 2,
+            chapterOffset = 150,
+            updateTime = 10,
+        })
+        f.sync.get_file_context = function()
+            return 1, chapters[1], false
+        end
+        f.sync.open_chapter = function() return true end
+        f.values.books.book.pending_remote_account = "100"
+        f.values.books.book.pending_remote_position = {
+            book_id = "book",
+            chapter_uid = 22,
+            chapter_idx = 2,
+            chapter_offset = 150,
+            percent = 75,
+        }
+        f.values.books.book.pending_remote_attempts = 0
+        f.document.page = 25
+        f.sync:on_reader_ready()
+        -- User turns to page 32 inside the 0.6s open delay before open_chapter runs.
+        f.document.page = 32
+        f.sync:on_page_update()
+        f.drain()
+        eq(f.sync:status().state, "switching_chapter",
+            "pending jump did not start chapter switch (" .. reason .. ")")
+        -- Async download is cancelled, busy, or fails.
+        eq(f.sync:cancel_pending_jump(reason), true,
+            "cancel_pending_jump failed for " .. reason)
+        eq(f.sync:status().dirty, true,
+            "cancel_pending_jump did not restore dirty for " .. reason)
+        f.sync.is_online = function() return false end
+        f.sync:on_close_document()
+        eq(f.values.books.book.pending_upload_position ~= nil
+            and f.values.books.book.pending_upload_position.chapter_offset, 32,
+            "page 32 lost after async cross-chapter cancel: " .. reason)
+    end
+end)
+
 test("automatic hooks stay disabled when flags are absent", function()
     local f = fixture({
         bookId = "book",

@@ -424,7 +424,40 @@ assert(opened and opened.body.text:find("书籍：三体", 1, true)
     and opened.body.text:find("微信读书拒绝了该标注", 1, true)
     and opened.body.text:find("测试批注", 1, true),
     "pending review view did not render rejected annotation book, reason and excerpt")
-opened.buttons[1][1].callback()
+local review_ann_btn = opened:getButtonById("review_annotations")
+assert(review_ann_btn, "pending review view missing Review annotations action button")
+local ann_confirmed, ann_dismissed = 0, 0
+view.library_db.listAnnotationReview = function()
+    return {
+        {
+            local_id = "ko:r1", book_id = "b-rej", title = "三体",
+            sync_state = "rejected", reason = "rejected",
+            text = "给岁月以文明", note = "测试批注",
+        },
+        {
+            local_id = "ko:u1", book_id = "b-rej", title = "三体",
+            sync_state = "unknown", reason = "legacy_replacement_unverified",
+            text = "弱小和无知不是生存的障碍", note = "",
+        },
+    }
+end
+view.library_db.confirmAnnotationReview = function() ann_confirmed = ann_confirmed + 1; return true end
+view.library_db.dismissAnnotationReview = function() ann_dismissed = ann_dismissed + 1; return true end
+review_ann_btn.callback()
+assert(opened and opened.title == "核对标注记录"
+    and opened.body.text:find("三体", 1, true)
+    and opened.body.text:find("测试批注", 1, true),
+    "annotation review dialog did not open with book and excerpt")
+opened:getButtonById("confirm").callback()
+assert(opened.text:find("三体", 1, true) and opened.text:find("测试批注", 1, true),
+    "confirm annotation review prompt omitted book or excerpt")
+opened:pressOK()
+assert(ann_confirmed == 1 and opened.body.text:find("弱小和无知不是生存的障碍", 1, true),
+    "confirming first review annotation did not advance to second record")
+opened:getButtonById("dismiss").callback()
+opened:pressOK()
+assert(ann_dismissed == 1 and shown_message:find("没有需要核对的标注记录", 1, true),
+    "dismissing final review annotation did not close cleanly")
 view:showManualSyncResult("choice_stale", status)
 assert(shown_message:find("本次选择未执行", 1, true),
     "choice_stale manual sync message was missing or misleading")

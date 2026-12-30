@@ -652,13 +652,14 @@ function ProgressSync:_apply_remote(remote, context, options)
             fraction = target.fraction,
             remote = copy(remote),
             notify = options.manual == true,
+            previous_dirty = previous_dirty == true,
         }
         self.state = "switching_chapter"
         local open_ok, opened, open_error = pcall(
             self.open_chapter, context.book, target.chapter)
         if not open_ok or opened == false then
             self.pending_jump = nil
-            self.dirty = previous_dirty
+            self.dirty = self.dirty or previous_dirty == true
             self.state = "error"
             return false, (open_ok and open_error or opened)
                 or "target_chapter_unavailable"
@@ -1205,8 +1206,13 @@ function ProgressSync:fail_pending_jump(book_id, reason, expected_chapter_uid)
         return false
     end
     local err = tostring(reason or "target_chapter_jump_failed")
+    local restored_dirty = false
     if pending_match then
+        restored_dirty = self.pending_jump.previous_dirty == true
         self.pending_jump = nil
+    end
+    if restored_dirty then
+        self.dirty = true
     end
     self.state = "error"
     self:_persist(book_id, {
@@ -1223,8 +1229,12 @@ end
 
 function ProgressSync:cancel_pending_jump(reason)
     if not self.pending_jump then return false end
-    local book_id = self.pending_jump.book_id
+    local pending = self.pending_jump
+    local book_id = pending.book_id
     self.pending_jump = nil
+    if pending.previous_dirty == true then
+        self.dirty = true
+    end
     self.state = "unverified"
     if book_id then
         local state = BookStore.getReading(self.settings, book_id)

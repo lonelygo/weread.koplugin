@@ -884,6 +884,14 @@ do
     local db_path = probe_db:databasePath()
     local raw = assert(helper.connect(db_path))
     raw:exec([[
+        CREATE TABLE local_annotation_snapshots (
+            book_id       TEXT NOT NULL,
+            document_path TEXT NOT NULL,
+            payload       TEXT NOT NULL,
+            updated_at    INTEGER NOT NULL,
+            sync_state    TEXT NOT NULL DEFAULT 'local_pending',
+            PRIMARY KEY (book_id, document_path)
+        ) WITHOUT ROWID;
         CREATE TABLE local_annotation_outbox (
             local_id        TEXT PRIMARY KEY,
             book_id         TEXT NOT NULL,
@@ -1493,6 +1501,509 @@ do
     os.remove(path)
     os.remove(path .. "-wal")
     os.remove(path .. "-shm")
+end
+
+-- 12. v1.8.18 audit: Native KOReader annotations (no id/uuid, using page/pos0/
+-- pos1/pageno/datetime/drawer/note) + reflow immunity + same-ID guard +
+-- remote_content_hash + replace_delete_pending inflight rejection races +
+-- legacy v7 coordinate safety + review reason preservation & resolution actions.
+do
+    local unique = os.tmpname()
+    os.remove(unique)
+    local books_table = { book = { book_id = "book", title = "Native Audit Book" } }
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-native-v1819" } end
+            if key == "sync" then return { upload_annotations = true } end
+            if key == "books" then return books_table end
+            return default
+        end,
+    }
+    local db = LibraryDB:new(settings)
+    local path = db:databasePath()
+    local active_task
+    local worker = {
+        busy = function() return active_task ~= nil end,
+        start = function(_self, opts) active_task = opts; return true, {} end,
+    }
+    local cloud_bm, cloud_rv = {}, {}
+    local bm_seq, rv_seq = 0, 0
+    local ops = {}
+    local fail_review_create = false
+    local fail_bm_remove = false
+    local dedup_review_id = nil
+    local ambig_pos0 = {}
+
+    local coord = OfflineAnnotations:new{
+        library_db = db,
+        settings = settings,
+        client = {
+            add_bookmark = function(_self, payload)
+                bm_seq = bm_seq + 1
+                local id = "bm-" .. bm_seq
+                cloud_bm[id] = { text = payload.markText, range = payload.range }
+                ops[#ops + 1] = "ADD_BM:" .. id .. ":" .. tostring(payload.range)
+                return id
+            end,
+            add_private_review = function(_self, payload)
+                if fail_review_create then
+                    ops[#ops + 1] = "REJECT_RV:" .. tostring(payload.range)
+                    return nil, "rejected"
+                end
+                local id = dedup_review_id
+                if not id then
+                    rv_seq = rv_seq + 1
+                    id = "rv-" .. rv_seq
+                end
+                cloud_rv[id] = {
+                    content = payload.content,
+                    text = payload.markText,
+                    range = payload.range,
+                }
+                ops[#ops + 1] = "ADD_RV:" .. id .. ":" .. tostring(payload.range)
+                return id
+            end,
+            remove_bookmark = function(_self, id)
+                if fail_bm_remove then
+                    ops[#ops + 1] = "REJECT_DEL_BM:" .. tostring(id)
+                    return false, "rejected"
+                end
+                assert(cloud_bm[id], "unexpected remove_bookmark for " .. tostring(id))
+                cloud_bm[id] = nil
+                ops[#ops + 1] = "DEL_BM:" .. tostring(id)
+                return true
+            end,
+            remove_private_review = function(_self, id, ctx)
+                assert(cloud_rv[id], "unexpected remove_private_review for " .. tostring(id))
+                assert(ctx and ctx.range == cloud_rv[id].range,
+                    "remove_private_review used wrong historical range: got "
+                        .. tostring(ctx and ctx.range) .. " want " .. tostring(cloud_rv[id].range))
+                cloud_rv[id] = nil
+                ops[#ops + 1] = "DEL_RV:" .. tostring(id) .. ":" .. tostring(ctx.range)
+                return true
+            end,
+        },
+        worker = worker,
+        scheduler = { scheduleIn = function() end, unschedule = function() end },
+        resolver = {
+            resolve = function(_doc, _book, ann)
+                if ambig_pos0[ann.pos0] then return nil, "ambiguous_selection" end
+                local range = ann.pos1:match("(%d+)$") == "40" and "33-40" or "33-34"
+                if ann.pos0:match("p%[(%d+)%]") then
+                    local idx = ann.pos0:match("p%[(%d+)%]")
+                    range = idx .. "0-" .. idx .. "5"
+                end
+                return {
+                    bookId = "book",
+                    chapterUid = 1,
+                    chapterIdx = 1,
+                    range = range,
+                    markText = ann.text,
+                    bookVersion = 1,
+                }
+            end,
+        },
+        is_online = function() return true end,
+        request_sync = function() end,
+        get_document = function() return { file = "/book.epub" } end,
+        get_book = function() return books_table.book end,
+        get_store = function() return {} end,
+        get_annotations = function() return {} end,
+        get_session = function() return 1 end,
+    }
+    local function finish_task()
+        local task = assert(active_task)
+        active_task = nil
+        local ok, val = pcall(task.task, { checkCancelled = function() end })
+        task.on_done({ ok = ok, value = val })
+    end
+    local function expire_backoff()
+        local raw = assert(db:open())
+        raw:exec("UPDATE local_annotation_outbox SET last_attempt_at=0")
+        raw:close()
+    end
+    local function count_map(tbl)
+        local n = 0
+        for _ in pairs(tbl) do n = n + 1 end
+        return n
+    end
+    local function clone_ann(a)
+        local c = {}
+        for k, v in pairs(a) do c[k] = v end
+        return c
+    end
+
+    -- P0-1A: Native KOReader highlight (NO id/uuid) resized via
+    -- AnnotationsModified({ new_item, old_item }) creates rv-2 BEFORE deleting rv-1.
+    local native1 = {
+        page = "/body/DocFragment[1]/body/p[1]/text().33",
+        pageno = 13,
+        pos0 = "/body/DocFragment[1]/body/p[1]/text().33",
+        pos1 = "/body/DocFragment[1]/body/p[1]/text().40",
+        text = "水&光",
+        note = "native v1",
+        datetime = "2026-12-30 10:00:01",
+        drawer = "lighten",
+    }
+    local anns = { native1 }
+    assert(coord:capture("book", "/book.epub", anns, { native1 }))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_rv) == 1)
+
+    ops = {}
+    local old1 = clone_ann(native1)
+    native1.pos1 = "/body/DocFragment[1]/body/p[1]/text().34"
+    native1.text = "水"
+    native1.datetime_updated = "2026-12-30 10:00:05"
+    assert(coord:capture("book", "/book.epub", anns, { native1, old1 }))
+    while coord:drain() do finish_task() end
+    assert(#ops == 2 and ops[1]:match("^ADD_RV:rv%-2:") and ops[2]:match("^DEL_RV:rv%-1:"),
+        "native resize deleted old cloud review before creating new one: "
+            .. table.concat(ops, " -> "))
+    assert(count_map(cloud_rv) == 1 and cloud_rv["rv-2"].text == "水")
+
+    -- P0-1B: Native resize with localization failure must NOT delete rv-2.
+    ops = {}
+    local old2 = clone_ann(native1)
+    native1.pos0 = "/body/DocFragment[1]/body/p[99]/text().0"
+    native1.page = native1.pos0
+    native1.pos1 = "/body/DocFragment[1]/body/p[99]/text().2"
+    ambig_pos0[native1.pos0] = true
+    assert(coord:capture("book", "/book.epub", anns, { native1, old2 }))
+    assert(not coord:drain(), "ambiguous native resize still queued a write")
+    assert(#ops == 0 and cloud_rv["rv-2"] ~= nil,
+        "ambiguous native resize prematurely deleted existing cloud review")
+
+    -- P0-1C: Native resize where new CREATE is rejected 3x must NOT delete rv-2.
+    ambig_pos0[native1.pos0] = nil
+    fail_review_create = true
+    local old3 = clone_ann(native1)
+    native1.pos0 = "/body/DocFragment[1]/body/p[1]/text().33"
+    native1.page = native1.pos0
+    native1.pos1 = "/body/DocFragment[1]/body/p[1]/text().40"
+    native1.text = "水&光"
+    assert(coord:capture("book", "/book.epub", anns, { native1, old3 }))
+    for _ = 1, 3 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    assert(cloud_rv["rv-2"] ~= nil and db:localAnnotationStatus().rejected == 1,
+        "rejected native resize deleted existing cloud review rv-2")
+    fail_review_create = false
+    -- Clean up native1 via review retry + delete.
+    assert(db:retryAnnotationReview(db:listAnnotationReview()[1]))
+    while coord:drain() do finish_task() end
+    anns = {}
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_rv) == 0)
+
+    -- P0-1D: Resize native thought WHILE first create is inflight and new
+    -- selection fails localization -> rv-4 stays on WeRead (never deleted!).
+    local inflight_native = {
+        page = "/body/DocFragment[1]/body/p[2]/text().33",
+        pageno = 13,
+        pos0 = "/body/DocFragment[1]/body/p[2]/text().33",
+        pos1 = "/body/DocFragment[1]/body/p[2]/text().40",
+        text = "水&光",
+        note = "first inflight",
+        datetime = "2026-12-30 10:01:00",
+        drawer = "lighten",
+    }
+    anns = { inflight_native }
+    assert(coord:capture("book", "/book.epub", anns, { inflight_native }))
+    assert(coord:drain() and active_task)
+    local old_inflight = clone_ann(inflight_native)
+    inflight_native.pos0 = "/body/DocFragment[1]/body/p[98]/text().0"
+    inflight_native.page = inflight_native.pos0
+    inflight_native.pos1 = "/body/DocFragment[1]/body/p[98]/text().2"
+    inflight_native.text = "水"
+    ambig_pos0[inflight_native.pos0] = true
+    assert(coord:capture("book", "/book.epub", anns, { inflight_native, old_inflight }))
+    finish_task()
+    assert(db:localAnnotationStatus().update_pending == 1
+        and db:localAnnotationStatus().delete_pending == nil
+        and not coord:drain() and count_map(cloud_rv) == 1,
+        "inflight native resize with ambiguous_selection deleted cloud review")
+    ambig_pos0[inflight_native.pos0] = nil
+    anns = {}
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_rv) == 0)
+
+    -- P0-2A: 20 synced native notes change ONLY pageno (13 -> 21) + local style
+    -- on reflow -> MUST produce 0 write requests!
+    anns = {}
+    for i = 1, 20 do
+        anns[i] = {
+            page = "/body/DocFragment[1]/body/p[" .. i .. "]/text().0",
+            pageno = 13,
+            pos0 = "/body/DocFragment[1]/body/p[" .. i .. "]/text().0",
+            pos1 = "/body/DocFragment[1]/body/p[" .. i .. "]/text().5",
+            text = "句" .. i,
+            note = "笔记" .. i,
+            datetime = string.format("2026-12-30 11:00:%02d", i),
+            drawer = "lighten",
+            color = "gray",
+        }
+    end
+    assert(coord:capture("book", "/book.epub", anns, anns))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_rv) == 20 and db:localAnnotationStatus().synced == 20)
+    ops = {}
+    for i = 1, 20 do
+        anns[i].pageno = 21
+        anns[i].color = "yellow"
+        anns[i].drawer = "underscore"
+        anns[i].datetime_updated = "2026-12-30 11:05:00"
+    end
+    assert(coord:capture("book", "/book.epub", anns, nil))
+    assert(not coord:drain() and #ops == 0,
+        "reflow pageno change triggered cloud writes: " .. tostring(#ops))
+
+    -- P0-2B: Same remote ID deduplication guard — if WeRead returns the exact
+    -- same reviewId during replacement, never issue remove_private_review on it.
+    local target_id
+    for id, v in pairs(cloud_rv) do
+        if v.content == "笔记1" then target_id = id; break end
+    end
+    assert(target_id)
+    dedup_review_id = target_id
+    ops = {}
+    anns[1].note = "笔记1-dedup"
+    assert(coord:capture("book", "/book.epub", anns, { anns[1] }))
+    assert(coord:drain()); finish_task()
+    dedup_review_id = nil
+    assert(#ops == 1 and ops[1]:match("^ADD_RV:" .. target_id:gsub("%-", "%%-"))
+        and cloud_rv[target_id] ~= nil,
+        "same-ID dedup replacement deleted the only cloud review")
+
+    -- P0-3: Offline edit v1 -> v2, then delete/restore selection twice ->
+    -- remote_content_hash proves cloud still has v1, so v2 MUST still upload!
+    anns = { anns[2] }
+    assert(coord:capture("book", "/book.epub", anns, {}))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_rv) == 1)
+    local p03_note = anns[1]
+    p03_note.note = "note-v2"
+    assert(coord:capture("book", "/book.epub", { p03_note }, { p03_note }))
+    -- Repeat absent -> restored twice without syncing.
+    for _ = 1, 2 do
+        assert(coord:capture("book", "/book.epub", {}, {}))
+        assert(coord:capture("book", "/book.epub", { p03_note }, { p03_note }))
+    end
+    assert(db:localAnnotationStatus().update_pending == 1
+        and db:localAnnotationStatus().synced == nil,
+        "repeated offline delete/restore reverted unuploaded v2 back to synced")
+    while coord:drain() do finish_task() end
+    local _, p03_cloud = next(cloud_rv)
+    assert(p03_cloud and p03_cloud.content == "note-v2",
+        "v2 was never sent to WeRead after repeated delete/restore")
+    assert(coord:capture("book", "/book.epub", {}, {}))
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_rv) == 0)
+
+    -- P1-1: Edit AND delete during inflight 3rd rejection of replace_delete_pending.
+    -- Subcase A (edit during 3rd inflight rejection):
+    local r1 = {
+        page = "/body/DocFragment[1]/body/p[5]/text().0",
+        pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[5]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[5]/text().5",
+        text = "r1",
+        datetime = "2026-12-30 12:00:01",
+        drawer = "lighten",
+    }
+    assert(coord:capture("book", "/book.epub", { r1 }, { r1 }))
+    assert(coord:drain()); finish_task()
+    fail_bm_remove = true
+    r1.note = "v1"
+    assert(coord:capture("book", "/book.epub", { r1 }, { r1 }))
+    assert(coord:drain()); finish_task() -- creates rv, enters replace_delete_pending
+    for _ = 1, 2 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    expire_backoff()
+    assert(coord:drain() and active_task) -- 3rd rejection inflight
+    r1.note = "v2"
+    assert(coord:capture("book", "/book.epub", { r1 }, { r1 }))
+    finish_task()
+    assert(db:localAnnotationStatus().replace_delete_pending == 1
+        and db:localAnnotationStatus().rejected == nil,
+        "edit during 3rd inflight replace_delete rejection froze row in rejected")
+    fail_bm_remove = false
+    while coord:drain() do finish_task() end
+    local _, r1_cloud = next(cloud_rv)
+    assert(count_map(cloud_bm) == 0 and count_map(cloud_rv) == 1
+        and r1_cloud.content == "v2",
+        "v2 did not sync after edit during 3rd inflight replace_delete rejection")
+    assert(coord:capture("book", "/book.epub", {}, {}))
+    while coord:drain() do finish_task() end
+
+    -- Subcase B (delete during 3rd inflight rejection):
+    local r2 = {
+        page = "/body/DocFragment[1]/body/p[6]/text().0",
+        pageno = 1,
+        pos0 = "/body/DocFragment[1]/body/p[6]/text().0",
+        pos1 = "/body/DocFragment[1]/body/p[6]/text().5",
+        text = "r2",
+        datetime = "2026-12-30 12:00:02",
+        drawer = "lighten",
+    }
+    assert(coord:capture("book", "/book.epub", { r2 }, { r2 }))
+    assert(coord:drain()); finish_task()
+    fail_bm_remove = true
+    r2.note = "v1"
+    assert(coord:capture("book", "/book.epub", { r2 }, { r2 }))
+    assert(coord:drain()); finish_task()
+    for _ = 1, 2 do
+        expire_backoff()
+        assert(coord:drain()); finish_task()
+    end
+    expire_backoff()
+    assert(coord:drain() and active_task) -- 3rd rejection inflight
+    assert(coord:capture("book", "/book.epub", {}, {})) -- deleted locally while inflight!
+    finish_task()
+    assert(db:localAnnotationStatus().replace_delete_pending == 1
+        and db:localAnnotationStatus().rejected == nil,
+        "delete during 3rd inflight replace_delete rejection froze row in rejected")
+    fail_bm_remove = false
+    while coord:drain() do finish_task() end
+    assert(count_map(cloud_bm) == 0 and count_map(cloud_rv) == 0
+        and next(db:localAnnotationStatus()) == nil,
+        "deleting during 3rd inflight replace_delete rejection left cloud orphans")
+
+    SyncStatus.invalidateAccount(settings)
+    os.remove(path)
+    os.remove(path .. "-wal")
+    os.remove(path .. "-shm")
+end
+
+-- 13. v1.8.18 audit P1-2 & P2-1: Legacy v7 modified thoughts are NOT backfilled
+-- with modified upload_payload as historical review/delete coordinates, and
+-- re-localization never overwrites review diagnosis reasons; review actions
+-- (confirm, retry, dismiss) close the loop safely.
+do
+    local unique = os.tmpname()
+    os.remove(unique)
+    local settings = {
+        data_dir = "/tmp",
+        get = function(_self, key, default)
+            if key == "account" then return { user_vid = unique .. "-v7-coords" } end
+            if key == "sync" then return { upload_annotations = true } end
+            return default
+        end,
+    }
+    local probe_db = LibraryDB:new(settings)
+    local db_path = probe_db:databasePath()
+    local raw = assert(helper.connect(db_path))
+    raw:exec([[
+        CREATE TABLE local_annotation_snapshots (
+            book_id       TEXT NOT NULL,
+            document_path TEXT NOT NULL,
+            payload       TEXT NOT NULL,
+            updated_at    INTEGER NOT NULL,
+            sync_state    TEXT NOT NULL DEFAULT 'local_pending',
+            PRIMARY KEY (book_id, document_path)
+        ) WITHOUT ROWID;
+        CREATE TABLE local_annotation_outbox (
+            local_id         TEXT PRIMARY KEY,
+            book_id          TEXT NOT NULL,
+            document_path    TEXT NOT NULL,
+            kind             TEXT NOT NULL,
+            payload          TEXT NOT NULL,
+            upload_payload   TEXT NOT NULL DEFAULT '',
+            present          INTEGER NOT NULL DEFAULT 1,
+            sync_state       TEXT NOT NULL,
+            remote_id        TEXT NOT NULL DEFAULT '',
+            remote_kind      TEXT NOT NULL DEFAULT '',
+            replacement_id   TEXT NOT NULL DEFAULT '',
+            replacement_kind TEXT NOT NULL DEFAULT '',
+            replacement_hash TEXT NOT NULL DEFAULT '',
+            reject_count     INTEGER NOT NULL DEFAULT 0,
+            created_at       INTEGER NOT NULL,
+            updated_at       INTEGER NOT NULL,
+            last_attempt_at  INTEGER NOT NULL DEFAULT 0,
+            last_error       TEXT NOT NULL DEFAULT '',
+            claim_token      TEXT NOT NULL DEFAULT '',
+            claimed_at       INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO local_annotation_outbox
+            (local_id, book_id, document_path, kind, payload, upload_payload,
+             present, sync_state, remote_id, remote_kind, replacement_id,
+             replacement_kind, replacement_hash, created_at, updated_at, last_error)
+        VALUES
+            ('ko:v7-synced', 'book', '/b.epub', 'thought',
+             '{["drawer"]="lighten",["id"]="v7-synced",["kind"]="thought",["note"]="n1",["page"]="p1",["text"]="t1"}',
+             '{["bookId"]="book",["chapterUid"]=1,["markText"]="t1",["range"]="10-14"}',
+             1, 'synced', 'rv-sync', 'thought', '', '', '', 1, 1, ''),
+            ('ko:v7-edited', 'book', '/b.epub', 'thought',
+             '{["drawer"]="lighten",["id"]="v7-edited",["kind"]="thought",["note"]="n2",["page"]="p2",["text"]="t2"}',
+             '{["bookId"]="book",["chapterUid"]=1,["markText"]="t2",["range"]="80-83"}',
+             1, 'update_pending', 'rv-old', 'thought', '', '', '', 1, 2, ''),
+            ('ko:v7-unverified', 'book', '/b.epub', 'thought',
+             '{["drawer"]="lighten",["id"]="v7-unverified",["kind"]="thought",["note"]="n3",["page"]="p3",["text"]="t3"}',
+             '{["bookId"]="book",["chapterUid"]=1,["markText"]="t3",["range"]="20-25"}',
+             1, 'unknown', 'rv-unk', '', '', '', '', 1, 3, 'legacy_replacement_unverified');
+        PRAGMA user_version = 7;
+    ]])
+    raw:close()
+
+    local db = LibraryDB:new(settings)
+    local counts = db:localAnnotationStatus()
+    assert(counts.synced == 1 and counts.unknown == 2
+        and counts.update_pending == nil,
+        "legacy v7 modified thought was not quarantined to prevent wrong delete coords")
+    assert(db:nextLocalAnnotationWork() == nil,
+        "legacy v7 modified thought remained runnable with fabricated remote_payload")
+
+    -- P2-1A: Re-capturing snapshot with valid upload_payload must preserve
+    -- legacy_replacement_unverified and legacy_remote_payload_unverified.
+    assert(db:putLocalAnnotationSnapshot("book", "/b.epub", {
+        {
+            id = "v7-synced", page = "p1", text = "t1", note = "n1", drawer = "lighten",
+            _weread_upload = { bookId = "book", chapterUid = 1, range = "10-14", markText = "t1" },
+        },
+        {
+            id = "v7-edited", page = "p2", text = "t2", note = "n2", drawer = "lighten",
+            _weread_upload = { bookId = "book", chapterUid = 1, range = "80-83", markText = "t2" },
+        },
+        {
+            id = "v7-unverified", page = "p3", text = "t3", note = "n3", drawer = "lighten",
+            _weread_upload = { bookId = "book", chapterUid = 1, range = "20-25", markText = "t3" },
+        },
+    }, {}))
+    local reviews = db:listAnnotationReview()
+    local reasons = {}
+    for _, item in ipairs(reviews) do reasons[item.local_id] = item.reason end
+    assert(reasons["ko:v7-unverified"] == "legacy_replacement_unverified",
+        "re-localization overwrote legacy_replacement_unverified: "
+            .. tostring(reasons["ko:v7-unverified"]))
+    assert(reasons["ko:v7-edited"] == "legacy_remote_payload_unverified",
+        "re-localization overwrote legacy_remote_payload_unverified: "
+            .. tostring(reasons["ko:v7-edited"]))
+
+    -- P2-1B: Retry on thought missing remote_payload refuses safely; confirm &
+    -- dismiss close out review records cleanly.
+    local edited_rec, unverified_rec
+    for _, item in ipairs(reviews) do
+        if item.local_id == "ko:v7-edited" then edited_rec = item end
+        if item.local_id == "ko:v7-unverified" then unverified_rec = item end
+    end
+    local retry_ok, retry_err = db:retryAnnotationReview(edited_rec)
+    assert(not retry_ok and retry_err == "missing_remote_payload",
+        "retryAnnotationReview allowed thought missing remote_payload")
+    assert(db:confirmAnnotationReview(unverified_rec))
+    assert(db:dismissAnnotationReview(edited_rec))
+    assert(#db:listAnnotationReview() == 0
+        and db:localAnnotationStatus().synced == 2
+        and db:localAnnotationStatus().local_existing == 1)
+
+    os.remove(db_path)
+    os.remove(db_path .. "-wal")
+    os.remove(db_path .. "-shm")
 end
 
 helper.cleanup()

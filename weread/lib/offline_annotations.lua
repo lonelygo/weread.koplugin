@@ -33,6 +33,83 @@ local function changed_ids(book_id, path, items)
     return changed
 end
 
+local function explicit_item_id(item)
+    if type(item) ~= "table" then return nil end
+    for _, key in ipairs({ "id", "uuid", "annotation_id", "annotationId" }) do
+        local v = item[key]
+        if (type(v) == "string" or type(v) == "number") and tostring(v) ~= "" then
+            return tostring(v)
+        end
+    end
+    return nil
+end
+
+-- KOReader's updateHighlight emits AnnotationsModified with both the updated
+-- item and the previous snapshot of that item. Pair removed and added native
+-- entries so selection resizes migrate the existing outbox row in place.
+local function resolve_renames(book_id, path, annotations, modified_items)
+    if type(modified_items) ~= "table" or #modified_items < 2 then return nil end
+    local present_ids = {}
+    for _, ann in ipairs(annotations or {}) do
+        if type(ann) == "table" then
+            present_ids[LibraryDB.annotationLocalId(book_id, path, ann)] = true
+        end
+    end
+    local present_mod, absent_mod = {}, {}
+    local seen_mod = {}
+    for _, item in ipairs(modified_items) do
+        if type(item) == "table" then
+            local id = LibraryDB.annotationLocalId(book_id, path, item)
+            if not seen_mod[id] then
+                seen_mod[id] = true
+                local entry = {
+                    id = id,
+                    explicit = explicit_item_id(item),
+                    datetime = tostring(item.datetime or item.date or ""),
+                }
+                if present_ids[id] then
+                    present_mod[#present_mod + 1] = entry
+                else
+                    absent_mod[#absent_mod + 1] = entry
+                end
+            end
+        end
+    end
+    if #present_mod == 0 or #absent_mod == 0 then return nil end
+    local renames, used_present, used_absent = {}, {}, {}
+    local function compatible(new_entry, old_entry)
+        if new_entry.id == old_entry.id then return false end
+        if new_entry.explicit and old_entry.explicit
+            and new_entry.explicit ~= old_entry.explicit then
+            return false
+        end
+        return true
+    end
+    for pi, p in ipairs(present_mod) do
+        if p.datetime ~= "" then
+            local match_index, match_count = nil, 0
+            for ai, a in ipairs(absent_mod) do
+                if not used_absent[ai] and a.datetime == p.datetime
+                    and compatible(p, a) then
+                    match_index = ai
+                    match_count = match_count + 1
+                end
+            end
+            if match_count == 1 and match_index then
+                renames[p.id] = absent_mod[match_index].id
+                used_present[pi] = true
+                used_absent[match_index] = true
+            end
+        end
+    end
+    if #present_mod == 1 and #absent_mod == 1
+        and not used_present[1] and not used_absent[1]
+        and compatible(present_mod[1], absent_mod[1]) then
+        renames[present_mod[1].id] = absent_mod[1].id
+    end
+    return next(renames) ~= nil and renames or nil
+end
+
 function OfflineAnnotations:new(options)
     options = options or {}
     local object = setmetatable({
@@ -358,8 +435,9 @@ function OfflineAnnotations:capture(book_id, path, annotations, modified_items)
         snapshot[#snapshot + 1] = item
     end
 
+    local renames = resolve_renames(book_id, path, annotations, modified_items)
     local saved = self.library_db:putLocalAnnotationSnapshot(
-        book_id, path, snapshot, { changed = modified })
+        book_id, path, snapshot, { changed = modified, renames = renames })
     if saved and #repair_chapters > 0 then
         self.source_repair_sequence = (self.source_repair_sequence or 0) + 1
         self.source_repair_pending = {
@@ -467,7 +545,13 @@ local function remove_annotation(client, remote_kind, remote_id, payload)
 end
 
 local function delete_context_for(row)
-    return copy(row.remote_payload or row.upload or { bookId = row.book_id })
+    if type(row.remote_payload) == "table" then
+        return copy(row.remote_payload)
+    end
+    if row.remote_kind ~= "thought" then
+        return copy(row.upload or { bookId = row.book_id })
+    end
+    return nil
 end
 
 local function reject_signature(row)
@@ -484,11 +568,19 @@ local function perform(client, row)
     if row.sync_state == "replace_delete_pending"
         or (row.sync_state == "delete_pending"
             and tostring(row.replacement_id or "") ~= "") then
-        if tostring(row.remote_id or "") == "" then
+        if tostring(row.remote_id or "") == "" or not delete_payload then
             return {
                 action = "replace_delete",
                 accepted = false,
                 reason = "unknown",
+                replacement_id = row.replacement_id,
+            }
+        end
+        if tostring(row.replacement_id or "") == tostring(row.remote_id or "")
+            and (row.replacement_kind == "" or row.replacement_kind == row.remote_kind) then
+            return {
+                action = "replace_delete",
+                accepted = true,
                 replacement_id = row.replacement_id,
             }
         end
@@ -504,9 +596,23 @@ local function perform(client, row)
     local replacing = row.sync_state == "update_pending"
         or (row.sync_state == "delete_pending" and row.present)
     if replacing then
+        if row.remote_id ~= "" and row.remote_kind == "thought" and not delete_payload then
+            return { action = "replace_create", reason = "unknown" }
+        end
         local replacement_id, create_reason = create_annotation(client, row)
         if not replacement_id then
             return { action = "replace_create", reason = create_reason }
+        end
+        replacement_id = tostring(replacement_id)
+        -- If WeRead deduplicates and returns the exact same remote ID, never
+        -- delete it (doing so would erase the only surviving cloud record).
+        if replacement_id == tostring(row.remote_id or "")
+            and row.kind == row.remote_kind then
+            return {
+                action = "replace",
+                accepted = true,
+                replacement_id = replacement_id,
+            }
         end
         local removed, remove_reason = remove_annotation(
             client, row.remote_kind, row.remote_id, delete_payload)
@@ -514,11 +620,11 @@ local function perform(client, row)
             action = "replace",
             accepted = removed == true,
             reason = remove_reason,
-            replacement_id = tostring(replacement_id),
+            replacement_id = replacement_id,
         }
     end
     if row.sync_state == "delete_pending" then
-        if tostring(row.remote_id or "") == "" then
+        if tostring(row.remote_id or "") == "" or not delete_payload then
             return { action = "delete", accepted = false, reason = "unknown" }
         end
         local removed, reason = remove_annotation(
@@ -572,6 +678,7 @@ function OfflineAnnotations:_finish(row, result)
             remote_id = outcome.remote_id,
             remote_kind = row.kind,
             remote_payload = row.upload_raw or "",
+            remote_content_hash = row.content_hash,
             submitted_hash = row.content_hash,
             reject_count = 0,
             reject_hash = "",
@@ -585,6 +692,7 @@ function OfflineAnnotations:_finish(row, result)
                 remote_id = outcome.replacement_id,
                 remote_kind = row.kind,
                 remote_payload = row.upload_raw or "",
+                remote_content_hash = row.content_hash,
                 replacement_id = "",
                 replacement_kind = "",
                 replacement_hash = "",
@@ -614,12 +722,16 @@ function OfflineAnnotations:_finish(row, result)
             and row.replacement_kind ~= ""
             and type(row.replacement_hash) == "string"
             and row.replacement_hash ~= ""
+            and (row.replacement_kind ~= "thought"
+                or (type(row.replacement_payload_raw) == "string"
+                    and row.replacement_payload_raw ~= ""))
         if has_verified_replacement then
             acknowledged = self.library_db:updateLocalAnnotationWork(row, {
                 sync_state = "synced",
                 remote_id = outcome.replacement_id,
                 remote_kind = row.replacement_kind,
                 remote_payload = promoted_payload,
+                remote_content_hash = row.replacement_hash,
                 replacement_id = "",
                 replacement_kind = "",
                 replacement_hash = "",
@@ -630,14 +742,15 @@ function OfflineAnnotations:_finish(row, result)
             })
         else
             -- Legacy pre-v1.8.17 rows did not store the replacement's submitted
-            -- kind or content hash. After deleting the old remote record we
-            -- cannot assume current local edits match the created replacement,
-            -- so quarantine for verification instead of marking synced.
+            -- kind, content hash, or review coordinates. After deleting the old
+            -- remote record we cannot assume current local edits match the
+            -- created replacement, so quarantine for verification.
             self.library_db:updateLocalAnnotationWork(row, {
                 sync_state = "unknown",
                 remote_id = outcome.replacement_id,
                 remote_kind = "",
                 remote_payload = promoted_payload,
+                remote_content_hash = "",
                 replacement_id = "",
                 replacement_kind = "",
                 replacement_hash = "",
